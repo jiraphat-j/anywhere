@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -71,17 +73,38 @@ def _validate_https_url(raw_url: str, *, allow_insecure_local: bool = False) -> 
     )
 
 
+def _probe_tunnel_health(issuer: str, *, deadline: float) -> bool:
+    """Poll `https://<tunnel>/health` until reachable (200 OK) or deadline expires."""
+    health_url = f"{issuer.rstrip('/')}/health"
+    while time.monotonic() < deadline:
+        try:
+            req = urllib.request.Request(health_url, method="GET")
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                if getattr(resp, "status", 200) == 200:
+                    return True
+        except (urllib.error.URLError, OSError):
+            pass
+        time.sleep(1.0)
+    return False
+
+
 def _start_cloudflared(local_port: int, timeout_seconds: float = 25.0) -> TunnelHandle:
     binary = _find_binary("cloudflared", WINDOWS_CLOUDFLARED_PATHS)
     if not binary:
         raise TunnelError(
             "cloudflared binary not found in PATH. Install cloudflared or use --url https://... / --tunnel tailscale."
         )
+    protocol = (os.environ.get("ANYWHERE_CLOUDFLARED_PROTOCOL") or "http2").strip().lower()
+    cmd = [binary, "tunnel", "--no-autoupdate"]
+    if protocol and protocol != "auto":
+        cmd.extend(["--protocol", protocol])
+    cmd.extend(["--url", f"http://127.0.0.1:{local_port}"])
+
     popen_kwargs: dict[str, object] = {}
     if os.name == "nt":
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     proc = subprocess.Popen(
-        [binary, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{local_port}"],
+        cmd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -94,6 +117,7 @@ def _start_cloudflared(local_port: int, timeout_seconds: float = 25.0) -> Tunnel
     found_url: list[str] = []
     recent_lines: list[str] = []
     ready = threading.Event()
+    conn_ready = threading.Event()
 
     def _reader() -> None:
         assert proc.stdout is not None
@@ -105,6 +129,8 @@ def _start_cloudflared(local_port: int, timeout_seconds: float = 25.0) -> Tunnel
             if m and not found_url:
                 found_url.append(m.group(0).rstrip("/"))
                 ready.set()
+            if "Registered tunnel connection" in line:
+                conn_ready.set()
 
     thread = threading.Thread(target=_reader, name="anywhere-cloudflared", daemon=True)
     thread.start()
@@ -119,6 +145,15 @@ def _start_cloudflared(local_port: int, timeout_seconds: float = 25.0) -> Tunnel
             raise TunnelError("Timed out waiting for cloudflared trycloudflare.com URL.")
         ready.wait(timeout=0.2)
 
+    conn_deadline = time.monotonic() + 8.0
+    while not conn_ready.is_set() and time.monotonic() < conn_deadline:
+        if proc.poll() is not None:
+            break
+        conn_ready.wait(timeout=0.2)
+
+    issuer = found_url[0]
+    verified = _probe_tunnel_health(issuer, deadline=time.monotonic() + 12.0)
+
     def _stop() -> None:
         if proc.poll() is None:
             proc.terminate()
@@ -127,11 +162,17 @@ def _start_cloudflared(local_port: int, timeout_seconds: float = 25.0) -> Tunnel
             except subprocess.TimeoutExpired:
                 proc.kill()
 
+    proto_label = protocol or "auto"
+    note = (
+        f"Ephemeral Cloudflare Quick Tunnel ({proto_label}, verified reachable)"
+        if verified
+        else f"Ephemeral Cloudflare Quick Tunnel ({proto_label}; DNS may still be propagating ~10s)"
+    )
     return TunnelHandle(
         kind="cloudflared",
-        issuer=found_url[0],
+        issuer=issuer,
         stop_fn=_stop,
-        note="Ephemeral Cloudflare Quick Tunnel",
+        note=note,
     )
 
 

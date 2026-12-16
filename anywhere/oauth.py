@@ -30,6 +30,7 @@ GOOGLE_CALLBACK_HOSTS = frozenset(
         "oauth-redirect.googleusercontent.com",
         "oauth-redirect-sandbox.googleusercontent.com",
         "oauth-redirect-test.googleusercontent.com",
+        "vertexaisearch.cloud.google.com",
     }
 )
 CALLBACK_PATH_RE = re.compile(r"^/(a|r)/[A-Za-z0-9._~/-]+$")
@@ -82,16 +83,19 @@ def is_valid_google_callback(uri: str) -> bool:
         parsed = urlparse(uri)
     except ValueError:
         return False
-    return (
-        parsed.scheme == "https"
-        and parsed.hostname in GOOGLE_CALLBACK_HOSTS
-        and parsed.port is None
-        and not parsed.username
-        and not parsed.password
-        and not parsed.query
-        and not parsed.fragment
-        and bool(CALLBACK_PATH_RE.match(parsed.path))
-    )
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname not in GOOGLE_CALLBACK_HOSTS
+        or parsed.port is not None
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
+        return False
+    if parsed.hostname == "vertexaisearch.cloud.google.com":
+        return parsed.path == "/oauth-redirect" or parsed.path.startswith("/oauth-redirect/")
+    return bool(CALLBACK_PATH_RE.match(parsed.path))
 
 
 class OAuthStore:

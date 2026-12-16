@@ -189,19 +189,37 @@ class TestOAuthFlow(unittest.TestCase):
     def test_google_callback_validation(self) -> None:
         self.assertTrue(is_valid_google_callback("https://oauth-redirect.googleusercontent.com/r/abc123"))
         self.assertTrue(is_valid_google_callback("https://oauth-redirect-sandbox.googleusercontent.com/a/app"))
+        self.assertTrue(is_valid_google_callback("https://vertexaisearch.cloud.google.com/oauth-redirect"))
+        self.assertFalse(is_valid_google_callback("https://vertexaisearch.cloud.google.com/other"))
         self.assertFalse(is_valid_google_callback("https://evil.example.com/r/abc"))
         self.assertFalse(is_valid_google_callback("http://oauth-redirect.googleusercontent.com/r/abc"))
         self.assertFalse(is_valid_google_callback("https://oauth-redirect.googleusercontent.com/r/abc?foo=1"))
 
     def test_discovery_and_unauthorized_mcp(self) -> None:
+        http_events: list[tuple[str, str, int, str]] = []
+        self.server.on_http = lambda m, p, s, d: http_events.append((m, p, s, d))
+
         s1, _, d1 = self._request("GET", "/.well-known/oauth-protected-resource/mcp")
         self.assertEqual(s1, 200)
         self.assertEqual(json.loads(d1)["resource"], f"{self.issuer}/mcp")
 
-        s2, _, d2 = self._request("GET", "/.well-known/oauth-authorization-server")
-        self.assertEqual(s2, 200)
-        meta = json.loads(d2)
-        self.assertEqual(meta["registration_endpoint"], f"{self.issuer}/register")
+        for meta_path in (
+            "/.well-known/oauth-authorization-server",
+            "/.well-known/oauth-authorization-server/mcp",
+            "/.well-known/openid-configuration",
+        ):
+            s2, _, d2 = self._request("GET", meta_path)
+            self.assertEqual(s2, 200, meta_path)
+            meta = json.loads(d2)
+            self.assertEqual(meta["registration_endpoint"], f"{self.issuer}/register")
+
+        sh1, _, dh1 = self._request("HEAD", "/.well-known/oauth-protected-resource/mcp")
+        self.assertEqual(sh1, 200)
+        self.assertEqual(dh1, b"")
+
+        sh2, _, dh2 = self._request("HEAD", "/health")
+        self.assertEqual(sh2, 200)
+        self.assertEqual(dh2, b"")
 
         s3, h3, _ = self._request(
             "POST",
@@ -211,6 +229,10 @@ class TestOAuthFlow(unittest.TestCase):
         )
         self.assertEqual(s3, 401)
         self.assertIn("resource_metadata=", h3.get("www-authenticate", ""))
+
+        s_bad, _, _ = self._request("GET", "/authorize?response_type=token")
+        self.assertEqual(s_bad, 400)
+        self.assertTrue(any(p == "/authorize" and st == 400 and "invalid authorize query" in det for _, p, st, det in http_events))
 
     def test_multi_client_pairing_refresh_and_selective_revoke(self) -> None:
         redirect = "https://oauth-redirect.googleusercontent.com/r/gemini-custom-app"

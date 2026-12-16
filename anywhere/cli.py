@@ -780,6 +780,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             detail = f" ({summary})" if summary else ""
             safe_print(_c("90", f"[mcp] ") + _c("1;34", actor) + f" -> {tool}{detail} [{badge}]")
 
+    def on_http_event(method: str, path: str, status: int, detail: str) -> None:
+        if not cfg.headless:
+            color = "32" if status < 400 else ("33" if status < 500 else "31")
+            extra = f" ({detail})" if detail else ""
+            safe_print(_c("90", "[http] ") + f"{method} {path} -> " + _c(color, str(status)) + _c("90", extra))
+
     def on_queue_event(event_type: str, item: QueueItem, detail: str) -> None:
         if cfg.headless or event_type == "added":
             return
@@ -825,7 +831,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         queue=queue,
         on_activity=on_mcp_activity,
     )
-    server = AnywhereServer(config=cfg, runtime=runtime, oauth=None)
+    server = AnywhereServer(config=cfg, runtime=runtime, oauth=None, on_http=on_http_event)
 
     local_port = server.start()
     tunnel_handle: TunnelHandle | None = None

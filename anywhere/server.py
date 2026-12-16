@@ -11,7 +11,7 @@ import re
 import secrets
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
 from . import __version__
@@ -40,6 +40,11 @@ AUTH_FIELDS = (
 PR_METADATA_PATHS = (
     "/.well-known/oauth-protected-resource",
     "/.well-known/oauth-protected-resource/mcp",
+)
+AUTH_METADATA_PATHS = (
+    "/.well-known/oauth-authorization-server",
+    "/.well-known/oauth-authorization-server/mcp",
+    "/.well-known/openid-configuration",
 )
 CSP_HEADER = (
     "default-src 'none'; "
@@ -93,8 +98,26 @@ class _RequestHandler(BaseHTTPRequestHandler):
             for k, v in headers.items():
                 self.send_header(k, v)
         self.end_headers()
-        if body:
+        if body and self.command != "HEAD":
             self.wfile.write(body)
+
+    def _notify_http(
+        self,
+        ctrl: "AnywhereServer",
+        method: str,
+        path: str,
+        status: int,
+        detail: str = "",
+    ) -> None:
+        if ctrl.on_http is None:
+            return
+        is_oauth_path = path.startswith("/.well-known/") or path in {"/register", "/authorize", "/token"}
+        if not is_oauth_path and (status < 400 or path.startswith("/_admin/") or path == "/health"):
+            return
+        try:
+            ctrl.on_http(method, path, status, detail)
+        except Exception:
+            pass
 
     def _send_json(
         self, status: int, data: Any, headers: dict[str, str] | None = None
@@ -165,12 +188,15 @@ class _RequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         self._dispatch("GET")
 
+    def do_HEAD(self) -> None:
+        self._dispatch("HEAD")
+
     def do_POST(self) -> None:
         self._dispatch("POST")
 
     def do_OPTIONS(self) -> None:
         self.send_response(204)
-        self.send_header("Allow", "GET, POST, OPTIONS")
+        self.send_header("Allow", "GET, POST, HEAD, OPTIONS")
         self.end_headers()
 
     def _dispatch(self, method: str) -> None:
@@ -183,7 +209,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(raw_url)
         path = parsed.path
 
-        if method == "GET" and path == "/health":
+        if method in {"GET", "HEAD"} and path == "/health":
             oauth = ctrl.oauth
             self._send_json(
                 200,
@@ -210,16 +236,20 @@ class _RequestHandler(BaseHTTPRequestHandler):
 
         oauth = ctrl.oauth
         if oauth is None:
+            self._notify_http(ctrl, method, path, 404, "oauth_disabled")
             self._send_json(404, {"error": "oauth_disabled"})
             return
 
         try:
             self._handle_oauth(method, path, parsed.query, oauth, ctrl)
         except OverflowError:
+            self._notify_http(ctrl, method, path, 413, "payload_too_large")
             self._send_json(413, {"error": "payload_too_large"})
-        except OAuthError:
+        except OAuthError as exc:
+            self._notify_http(ctrl, method, path, 400, str(exc))
             self._send_json(400, {"error": "invalid_request"})
         except Exception:
+            self._notify_http(ctrl, method, path, 500, "server_error")
             self._send_json(500, {"error": "server_error"})
 
     def _authenticate_mcp(self, ctrl: AnywhereServer) -> str | None:
@@ -244,15 +274,18 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 if ctrl.oauth is not None
                 else "Bearer"
             )
+            self._notify_http(ctrl, method, "/mcp", 401, "unauthorized")
             self._send_json(401, {"error": "invalid_token"}, headers={"WWW-Authenticate": www_auth})
             return
 
         if method != "POST":
+            self._notify_http(ctrl, method, "/mcp", 405, "method_not_allowed")
             self._send_json(405, {"error": "method_not_allowed"}, headers={"Allow": "POST"})
             return
 
         ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
         if ctype != "application/json":
+            self._notify_http(ctrl, method, "/mcp", 415, "unsupported_media_type")
             self._send_json(415, {"error": "unsupported_media_type"})
             return
 
@@ -260,9 +293,11 @@ class _RequestHandler(BaseHTTPRequestHandler):
             raw = self._read_body(MAX_MCP_BODY_BYTES)
             payload = json.loads(raw.decode("utf-8"))
         except OverflowError:
+            self._notify_http(ctrl, method, "/mcp", 413, "payload_too_large")
             self._send_json(413, {"error": "payload_too_large"})
             return
         except (OAuthError, UnicodeDecodeError, json.JSONDecodeError):
+            self._notify_http(ctrl, method, "/mcp", 400, "invalid_body")
             self._send_json(400, {"error": "invalid_body"})
             return
 
@@ -555,7 +590,8 @@ class _RequestHandler(BaseHTTPRequestHandler):
         oauth: OAuthStore,
         ctrl: AnywhereServer,
     ) -> None:
-        if method == "GET" and path in PR_METADATA_PATHS and not query:
+        if method in {"GET", "HEAD"} and path in PR_METADATA_PATHS and not query:
+            self._notify_http(ctrl, method, path, 200)
             self._send_json(
                 200,
                 {
@@ -567,7 +603,8 @@ class _RequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if method == "GET" and path == "/.well-known/oauth-authorization-server" and not query:
+        if method in {"GET", "HEAD"} and path in AUTH_METADATA_PATHS and not query:
+            self._notify_http(ctrl, method, path, 200)
             self._send_json(
                 200,
                 {
@@ -607,6 +644,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
             if reg["client_secret"]:
                 payload["client_secret"] = reg["client_secret"]
                 payload["client_secret_expires_at"] = 0
+            self._notify_http(ctrl, method, path, 201, f"auth={reg['auth_method']}")
             self._send_json(201, payload)
             return
 
@@ -620,6 +658,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 or resource != oauth.resource
             ):
                 raise OAuthError("invalid authorize query")
+            self._notify_http(ctrl, method, path, 200, "approval_page")
             self._send_html(200, self._render_approval_page(oauth, ctrl, params, retry=False))
             return
 
@@ -651,6 +690,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 )
             except OAuthError as exc:
                 if "invalid pairing code" in str(exc):
+                    self._notify_http(ctrl, method, path, 400, "invalid_pin")
                     self._send_html(400, self._render_approval_page(oauth, ctrl, params, retry=True))
                     return
                 raise
@@ -667,6 +707,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 f"<p><a id='continue' href='{html.escape(redirect_target, quote=True)}' rel='noreferrer'>Continue to Gemini</a></p>"
                 "</body></html>"
             )
+            self._notify_http(ctrl, method, path, 200, "code_issued")
             self._send_html(200, approved_html, headers={"Referrer-Policy": "no-referrer"})
             return
 
@@ -710,6 +751,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
                     redirect_uri=params.get("redirect_uri", ""),
                     resource=params.get("resource"),
                 )
+                self._notify_http(ctrl, method, path, 200, "authorization_code")
                 self._send_json(200, tokens)
                 return
 
@@ -721,11 +763,13 @@ class _RequestHandler(BaseHTTPRequestHandler):
                     refresh_token=params.get("refresh_token", ""),
                     resource=params.get("resource"),
                 )
+                self._notify_http(ctrl, method, path, 200, "refresh_token")
                 self._send_json(200, tokens)
                 return
 
             raise OAuthError("unsupported grant_type")
 
+        self._notify_http(ctrl, method, path, 404, "not_found")
         self._send_json(404, {"error": "not_found"})
 
 
@@ -739,11 +783,13 @@ class AnywhereServer:
         runtime: McpRuntime,
         oauth: OAuthStore | None = None,
         admin_token: str | None = None,
+        on_http: Callable[[str, str, int, str], None] | None = None,
     ) -> None:
         self.config = config
         self.runtime = runtime
         self.oauth = oauth
         self.admin_token = admin_token or secrets.token_urlsafe(32)
+        self.on_http = on_http
         self._httpd: AnywhereHttpServer | None = None
         self._thread: threading.Thread | None = None
 
