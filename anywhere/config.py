@@ -10,11 +10,11 @@ from typing import Literal
 
 PermissionMode = Literal["ro", "edit", "full"]
 TunnelKind = Literal["none", "cloudflared", "tailscale"]
-ShellKind = Literal["auto", "powershell", "pwsh", "cmd", "bash", "wsl", "sh"]
+ShellKind = Literal["auto", "powershell", "pwsh", "cmd", "bash", "zsh", "wsl", "sh"]
 
 VALID_MODES: tuple[PermissionMode, ...] = ("ro", "edit", "full")
 VALID_TUNNELS: tuple[TunnelKind, ...] = ("none", "cloudflared", "tailscale")
-VALID_SHELLS: tuple[ShellKind, ...] = ("auto", "powershell", "pwsh", "cmd", "bash", "wsl", "sh")
+VALID_SHELLS: tuple[ShellKind, ...] = ("auto", "powershell", "pwsh", "cmd", "bash", "zsh", "wsl", "sh")
 
 
 def default_state_dir(primary_root: Path, env: dict[str, str] | None = None) -> Path:
@@ -51,7 +51,7 @@ class Config:
     port: int = 8787
     issuer: str | None = None
     tunnel: TunnelKind = "none"
-    auto_funnel: bool = False
+    auto_funnel: bool = True
     bearer_token: str | None = None
     state_dir: Path = field(default_factory=lambda: default_state_dir(Path.cwd()))
     board_file: str = ".anywhere-board.md"
@@ -105,7 +105,7 @@ class Config:
         bearer = (source.get("ANYWHERE_TOKEN") or "").strip() or None
         board_file = (source.get("ANYWHERE_BOARD_FILE") or ".anywhere-board.md").strip()
         allow_insecure = _parse_bool(source.get("ANYWHERE_ALLOW_INSECURE_LOCAL"), False)
-        auto_funnel = _parse_bool(source.get("ANYWHERE_AUTO_FUNNEL"), False)
+        auto_funnel = _parse_bool(source.get("ANYWHERE_AUTO_FUNNEL"), True)
         poll_raw = (source.get("ANYWHERE_POLL_INTERVAL") or "1.0").strip()
         poll_interval = float(poll_raw)
         shell_raw = (source.get("ANYWHERE_SHELL") or "auto").strip().lower()

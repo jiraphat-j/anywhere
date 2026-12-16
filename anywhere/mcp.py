@@ -209,7 +209,7 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
                 "shell": {
                     "type": "string",
                     "enum": list(VALID_SHELLS),
-                    "description": "Optional shell override ('auto', 'powershell', 'pwsh', 'bash', 'wsl', 'cmd', 'sh').",
+                    "description": "Optional shell override ('auto', 'powershell', 'pwsh', 'bash', 'zsh', 'wsl', 'cmd', 'sh').",
                 },
                 "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 300, "description": "Timeout in seconds for foreground runs (default 60)."},
                 "background": {"type": "boolean", "description": "Start as a background interactive session (default false)."},
@@ -446,7 +446,7 @@ class McpRuntime:
             f"| Available shells: {', '.join(self._processes.available_shells)} | Python: {sys.executable}. "
             "Use read_file (supports text, images, audio, PDFs, Office docs, and archives), "
             "write_file, edit_file, apply_patch, manage_file, glob_files, todo_list, web_fetch, and exec_command "
-            "(with optional `shell` like 'powershell', 'pwsh', 'bash', 'wsl', or 'cmd') "
+            "(with optional `shell` like 'powershell', 'pwsh', 'bash', 'zsh', 'wsl', or 'cmd') "
             "to explore, plan, write, edit, delete, and run code. "
             f"{desktop_note}"
             "Every read_file and list_dir response includes live file metadata (modified ISO timestamp, age, sha256, and last actor). "

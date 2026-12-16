@@ -13,22 +13,25 @@ git clone https://github.com/jiraphat-j/anywhere.git
 cd anywhere
 python -m pip install -e .
 
-# Optional: instant HTTPS tunnel without a domain
-winget install Cloudflare.cloudflared
+# Recommended: permanent HTTPS URL via Tailscale Funnel (sign in via tray icon after install)
+winget install Tailscale.Tailscale
 ```
 
 Then run in PowerShell targeting any folder you want an AI agent to work on:
 
 ```powershell
-# Instant HTTPS tunnel via Cloudflare
-anywhere C:\path\to\your\work --tunnel cloudflared
+# Permanent HTTPS URL via Tailscale Funnel (pair once, survives restarts)
+anywhere C:\path\to\your\work --tunnel tailscale
 
 # Or specify PowerShell / Git Bash as default exec_command shell
-anywhere C:\path\to\your\work --tunnel cloudflared --shell pwsh
-anywhere C:\path\to\your\work --tunnel cloudflared --shell bash
+anywhere C:\path\to\your\work --tunnel tailscale --shell pwsh
+anywhere C:\path\to\your\work --tunnel tailscale --shell bash
+
+# Quick throwaway test without Tailscale (URL changes every restart):
+anywhere C:\path\to\your\work --tunnel cloudflared
 ```
 
-*(Prefer not to `pip install`? Set `PYTHONPATH` once in your session: `$env:PYTHONPATH="C:\path\to\anywhere"; python -m anywhere C:\path\to\your\work --tunnel cloudflared`.)*
+*(Prefer not to `pip install`, or `anywhere` isn't on `PATH`? Set `PYTHONPATH` once: `$env:PYTHONPATH="C:\path\to\anywhere"; python -m anywhere C:\path\to\your\work --tunnel tailscale`.)*
 
 > [!TIP]
 > Regardless of `--shell`, AI agents can override `shell` per tool call (`"powershell"`, `"pwsh"`, `"bash"`, `"wsl"`, `"cmd"`, `"sh"`), so one Gemini agent can run PowerShell commands and Linux bash pipelines (`grep`, `awk`, `bash -lc ...`) on the same Windows workspace.

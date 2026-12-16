@@ -107,15 +107,16 @@ You can test the exact same `/srv/workspace` folder in Docker behind the same Ca
    ```sh
    sudo systemctl stop anywhere
    ```
-2. Start the container pointing at `/srv/workspace` and your Option C domain (matching your VM user's UID/GID so mounted files have clean ownership):
+2. Start the container pointing at `/srv/workspace` and your Option C domain (matching your VM user's UID/GID so mounted files have clean ownership; avoid `export UID=...` because `UID` is read-only in `bash`):
    ```sh
-   export UID=$(id -u anywhere)
-   export GID=$(id -g anywhere)
+   ANYWHERE_UID=$(id -u anywhere) \
+   ANYWHERE_GID=$(id -g anywhere) \
    ANYWHERE_WORK_DIR=/srv/workspace \
    ANYWHERE_URL=https://vm.example.com \
    ANYWHERE_TUNNEL=none \
    docker compose up -d --build
    ```
+   *(Or use Tailscale Funnel on the host: `tailscale funnel --bg --https=443 http://127.0.0.1:8787` and set `ANYWHERE_URL=https://<your-node>.ts.net`.)*
    *(If you only want a quick throwaway test without a domain, set `ANYWHERE_URL="" ANYWHERE_TUNNEL=cloudflared`.)*
 3. Check logs and run `ctl` commands inside the running container:
    ```sh

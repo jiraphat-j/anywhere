@@ -8,6 +8,7 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -643,11 +644,18 @@ def _linux_capture_png(region: dict[str, int] | None = None) -> tuple[bytes, Cap
                 res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
                 captured = res.returncode == 0 and tmp_path.exists() and tmp_path.stat().st_size > 0
 
-        if not captured and has_x11 and region is None:
+        if not captured:
             for tool_cmd in (
-                ["xfce4-screenshooter", "-f", "-s", str(tmp_path)],
                 ["gnome-screenshot", "-f", str(tmp_path)],
+                ["spectacle", "-b", "-n", "-o", str(tmp_path)],
+                *(
+                    (["xfce4-screenshooter", "-f", "-s", str(tmp_path)],)
+                    if has_x11 and region is None
+                    else ()
+                ),
             ):
+                if region is not None and tool_cmd[0] in {"gnome-screenshot", "spectacle"}:
+                    continue
                 if shutil.which(tool_cmd[0]):
                     res = subprocess.run(tool_cmd, capture_output=True, text=True, timeout=10)
                     if res.returncode == 0 and tmp_path.exists() and tmp_path.stat().st_size > 0:
@@ -656,7 +664,11 @@ def _linux_capture_png(region: dict[str, int] | None = None) -> tuple[bytes, Cap
 
         if not captured:
             raise RuntimeError(
-                "No supported screenshot utility succeeded. On Kali/Debian install: sudo apt update && sudo apt install -y scrot xdotool wmctrl"
+                "No supported screenshot utility succeeded. Install screenshot tools for your distro:\n"
+                "  Debian/Ubuntu/Kali: sudo apt install -y scrot xdotool wmctrl\n"
+                "  Fedora/RHEL:        sudo dnf install -y scrot xdotool wmctrl\n"
+                "  Arch/Manjaro:       sudo pacman -S --needed scrot xdotool wmctrl\n"
+                "  Wayland compositors: install `grim` (wlroots), `spectacle` (KDE), or `gnome-screenshot` (GNOME)."
             )
 
         png_bytes = tmp_path.read_bytes()
@@ -760,10 +772,23 @@ def _linux_perform_action(
     keys: str | None,
     delta: int,
 ) -> str:
-    _linux_require_display()
+    has_x11, has_wayland = _linux_require_display()
     xdotool = shutil.which("xdotool")
     if not xdotool:
-        raise RuntimeError("`xdotool` is required on Linux/Kali (`sudo apt install -y xdotool`).")
+        if has_wayland and not has_x11:
+            raise RuntimeError(
+                "GUI input on Linux uses `xdotool` (X11/XWayland), which is unavailable on a pure Wayland session without DISPLAY. "
+                "Log into an X11 desktop session or start `Xvfb :99 -screen 0 1280x720x24`."
+            )
+        raise RuntimeError(
+            "`xdotool` is required on Linux for mouse/keyboard input "
+            "(Debian/Kali: `sudo apt install -y xdotool` | Fedora: `sudo dnf install -y xdotool` | Arch: `sudo pacman -S xdotool`)."
+        )
+    if has_wayland and not has_x11:
+        raise RuntimeError(
+            "Wayland session detected without X11 DISPLAY. `xdotool` requires X11/XWayland; "
+            "switch to an X11 session or run under Xvfb (`DISPLAY=:99`)."
+        )
 
     btn_num = {"left": "1", "middle": "2", "right": "3"}.get((button or "left").lower())
     if btn_num is None:
@@ -835,6 +860,350 @@ def _linux_perform_action(
 
 
 # ---------------------------------------------------------------------------
+# macOS native CoreGraphics + screencapture + System Events backend
+# ---------------------------------------------------------------------------
+
+class _CGPoint(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+
+def _load_coregraphics() -> Any:
+    cg_path = "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"
+    cg = ctypes.CDLL(cg_path)
+    cg.CGMainDisplayID.restype = ctypes.c_uint32
+    cg.CGDisplayPixelsWide.argtypes = [ctypes.c_uint32]
+    cg.CGDisplayPixelsWide.restype = ctypes.c_size_t
+    cg.CGDisplayPixelsHigh.argtypes = [ctypes.c_uint32]
+    cg.CGDisplayPixelsHigh.restype = ctypes.c_size_t
+    cg.CGEventCreateMouseEvent.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        _CGPoint,
+        ctypes.c_uint32,
+    ]
+    cg.CGEventCreateMouseEvent.restype = ctypes.c_void_p
+    cg.CGEventSetIntegerValueField.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int64]
+    cg.CGEventSetIntegerValueField.restype = None
+    cg.CGEventCreateScrollWheelEvent.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_int32,
+    ]
+    cg.CGEventCreateScrollWheelEvent.restype = ctypes.c_void_p
+    cg.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+    cg.CGEventPost.restype = None
+    cg.CFRelease.argtypes = [ctypes.c_void_p]
+    cg.CFRelease.restype = None
+    return cg
+
+
+def _macos_screen_size(fallback_w: int, fallback_h: int) -> tuple[int, int]:
+    try:
+        cg = _load_coregraphics()
+        did = cg.CGMainDisplayID()
+        w = int(cg.CGDisplayPixelsWide(did))
+        h = int(cg.CGDisplayPixelsHigh(did))
+        if w > 0 and h > 0:
+            return w, h
+    except Exception:
+        pass
+    return fallback_w, fallback_h
+
+
+def _macos_capture_png(region: dict[str, int] | None = None) -> tuple[bytes, CaptureTransform]:
+    screencapture = shutil.which("screencapture") or "/usr/sbin/screencapture"
+    if not Path(screencapture).exists() and not shutil.which("screencapture"):
+        raise RuntimeError("macOS `screencapture` utility not found.")
+
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+        tmp_path = Path(tf.name)
+    try:
+        cmd = [screencapture, "-x"]
+        if region is not None:
+            cmd.extend(
+                [
+                    "-R",
+                    f"{int(region['x'])},{int(region['y'])},{int(region['width'])},{int(region['height'])}",
+                ]
+            )
+        cmd.append(str(tmp_path))
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        if res.returncode != 0 or not tmp_path.exists() or tmp_path.stat().st_size == 0:
+            detail = (res.stderr or res.stdout or "").strip()
+            raise RuntimeError(
+                "macOS screen capture failed"
+                + (f": {detail}. " if detail else ". ")
+                + "Grant Screen Recording permission to your terminal/Python in "
+                "System Settings -> Privacy & Security -> Screen & System Audio Recording."
+            )
+        png_bytes = tmp_path.read_bytes()
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+    dims = sniff_image_dimensions(png_bytes, "image/png")
+    if not dims:
+        raise RuntimeError("Captured macOS screenshot was not a valid PNG.")
+    img_w, img_h = dims
+    sw, sh = _macos_screen_size(img_w, img_h)
+    ox = int(region["x"]) if region else 0
+    oy = int(region["y"]) if region else 0
+    src_w = int(region["width"]) if region else sw
+    src_h = int(region["height"]) if region else sh
+    return png_bytes, CaptureTransform(
+        origin_x=ox,
+        origin_y=oy,
+        src_width=src_w,
+        src_height=src_h,
+        img_width=img_w,
+        img_height=img_h,
+        screen_width=sw,
+        screen_height=sh,
+    )
+
+
+def _run_osascript(script: str, args: list[str] | None = None, *, timeout: float = 10.0) -> str:
+    osascript = shutil.which("osascript") or "/usr/bin/osascript"
+    cmd = [osascript, "-e", script]
+    if args:
+        cmd.extend(args)
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout or "").strip()
+        if "-1719" in err or "not allowed assistive access" in err.lower() or "1002" in err:
+            raise RuntimeError(
+                "macOS Accessibility permission required: enable your terminal/Python in "
+                "System Settings -> Privacy & Security -> Accessibility."
+            )
+        raise RuntimeError(f"osascript failed: {err or f'exit {res.returncode}'}")
+    return res.stdout
+
+
+def _macos_list_windows() -> list[dict[str, Any]]:
+    script = (
+        'tell application "System Events"\n'
+        "  set outLines to {}\n"
+        "  repeat with p in (every application process whose visible is true)\n"
+        "    set appName to name of p\n"
+        "    set isFront to frontmost of p\n"
+        "    try\n"
+        "      repeat with w in windows of p\n"
+        "        set wName to name of w\n"
+        "        set pos to position of w\n"
+        "        set sz to size of w\n"
+        '        set end of outLines to (appName & " - " & wName & "\\t" & (item 1 of pos) & "\\t" & '
+        '(item 2 of pos) & "\\t" & (item 1 of sz) & "\\t" & (item 2 of sz) & "\\t" & isFront)\n'
+        "      end repeat\n"
+        "    end try\n"
+        "  end repeat\n"
+        '  set AppleScript\'s text item delimiters to "\\n"\n'
+        "  return outLines as text\n"
+        "end tell"
+    )
+    out = _run_osascript(script, timeout=8.0)
+    windows: list[dict[str, Any]] = []
+    for idx, line in enumerate(out.splitlines(), start=1):
+        parts = line.split("\t")
+        if len(parts) < 6:
+            continue
+        title, x_s, y_s, w_s, h_s, front_s = parts[:6]
+        try:
+            windows.append(
+                {
+                    "id": str(idx),
+                    "title": title.strip(),
+                    "x": int(float(x_s)),
+                    "y": int(float(y_s)),
+                    "width": int(float(w_s)),
+                    "height": int(float(h_s)),
+                    "active": front_s.strip().lower() == "true",
+                }
+            )
+        except ValueError:
+            continue
+    return windows
+
+
+def _macos_focus_window(target: str) -> dict[str, Any]:
+    needle = target.strip().lower()
+    windows = _macos_list_windows()
+    match = next((w for w in windows if needle in w["title"].lower()), None)
+    if match is None:
+        raise ValueError(f"No visible window matching {target!r}.")
+    app_name = match["title"].split(" - ", 1)[0].strip()
+    script = (
+        "on run argv\n"
+        "  set appName to item 1 of argv\n"
+        '  tell application "System Events" to set frontmost of process appName to true\n'
+        "end run"
+    )
+    _run_osascript(script, [app_name], timeout=5.0)
+    time.sleep(0.15)
+    return match
+
+
+_MACOS_KEYCODES: dict[str, int] = {
+    "enter": 36,
+    "return": 36,
+    "tab": 48,
+    "space": 49,
+    "backspace": 51,
+    "bs": 51,
+    "del": 117,
+    "delete": 117,
+    "esc": 53,
+    "escape": 53,
+    "left": 123,
+    "right": 124,
+    "down": 125,
+    "up": 126,
+    "home": 115,
+    "end": 119,
+    "pageup": 116,
+    "pgup": 116,
+    "pagedown": 121,
+    "pgdn": 121,
+}
+_MACOS_MODS: dict[str, str] = {
+    "cmd": "command down",
+    "command": "command down",
+    "win": "command down",
+    "super": "command down",
+    "meta": "command down",
+    "ctrl": "control down",
+    "control": "control down",
+    "alt": "option down",
+    "option": "option down",
+    "shift": "shift down",
+}
+
+
+def _macos_perform_action(
+    *,
+    action: str,
+    sx: int | None,
+    sy: int | None,
+    to_sx: int | None,
+    to_sy: int | None,
+    button: str,
+    text: str | None,
+    keys: str | None,
+    delta: int,
+) -> str:
+    if action == "type_text":
+        assert text is not None
+        script = (
+            "on run argv\n"
+            '  tell application "System Events" to keystroke (item 1 of argv)\n'
+            "end run"
+        )
+        _run_osascript(script, [text], timeout=15.0)
+        return f"Typed {len(text)} character(s)"
+
+    if action == "hotkey":
+        assert keys is not None
+        parts = [p.strip() for p in keys.split("+") if p.strip()]
+        if not parts:
+            raise ValueError("keys must be non-empty.")
+        mods: list[str] = []
+        key_tokens: list[str] = []
+        for p in parts:
+            mod = _MACOS_MODS.get(p.lower())
+            if mod:
+                mods.append(mod)
+            else:
+                key_tokens.append(p)
+        if not key_tokens:
+            raise ValueError(f"Unsupported hotkey {keys!r}: missing primary key.")
+        main_key = key_tokens[-1]
+        using_clause = f" using {{{', '.join(mods)}}}" if mods else ""
+        kc = _MACOS_KEYCODES.get(main_key.lower())
+        if kc is not None:
+            script = f'tell application "System Events" to key code {kc}{using_clause}'
+            _run_osascript(script, timeout=5.0)
+        else:
+            script = (
+                "on run argv\n"
+                f'  tell application "System Events" to keystroke (item 1 of argv){using_clause}\n'
+                "end run"
+            )
+            _run_osascript(script, [main_key], timeout=5.0)
+        return f"Pressed hotkey {'+'.join(parts)}"
+
+    cg = _load_coregraphics()
+    kCGHIDEventTap = 0
+    kCGMouseEventClickState = 1
+
+    def _post_mouse(ev_type: int, x_pos: int, y_pos: int, btn: int, clicks: int = 1) -> None:
+        ev = cg.CGEventCreateMouseEvent(None, ev_type, _CGPoint(float(x_pos), float(y_pos)), btn)
+        if not ev:
+            raise RuntimeError("CGEventCreateMouseEvent failed (check macOS Accessibility permissions).")
+        try:
+            if clicks > 1:
+                cg.CGEventSetIntegerValueField(ev, kCGMouseEventClickState, clicks)
+            cg.CGEventPost(kCGHIDEventTap, ev)
+        finally:
+            cg.CFRelease(ev)
+
+    btn_norm = (button or "left").lower()
+    if action == "right_click":
+        btn_norm = "right"
+    if btn_norm == "left":
+        down_ev, up_ev, drag_ev, btn_code = 1, 2, 6, 0
+    elif btn_norm == "right":
+        down_ev, up_ev, drag_ev, btn_code = 3, 4, 7, 1
+    elif btn_norm == "middle":
+        down_ev, up_ev, drag_ev, btn_code = 25, 26, 27, 2
+    else:
+        raise ValueError(f"Unsupported mouse button: {button!r}")
+
+    if action == "move":
+        assert sx is not None and sy is not None
+        _post_mouse(5, sx, sy, 0)
+        return f"Moved cursor to ({sx}, {sy})"
+
+    if action in {"click", "double_click", "right_click"}:
+        assert sx is not None and sy is not None
+        _post_mouse(5, sx, sy, 0)
+        time.sleep(0.02)
+        _post_mouse(down_ev, sx, sy, btn_code, clicks=1)
+        _post_mouse(up_ev, sx, sy, btn_code, clicks=1)
+        if action == "double_click":
+            time.sleep(0.05)
+            _post_mouse(down_ev, sx, sy, btn_code, clicks=2)
+            _post_mouse(up_ev, sx, sy, btn_code, clicks=2)
+        return f"{action} at ({sx}, {sy})"
+
+    if action == "drag":
+        assert sx is not None and sy is not None and to_sx is not None and to_sy is not None
+        _post_mouse(5, sx, sy, 0)
+        time.sleep(0.02)
+        _post_mouse(down_ev, sx, sy, btn_code)
+        time.sleep(0.05)
+        _post_mouse(drag_ev, to_sx, to_sy, btn_code)
+        time.sleep(0.05)
+        _post_mouse(up_ev, to_sx, to_sy, btn_code)
+        return f"Dragged from ({sx}, {sy}) to ({to_sx}, {to_sy})"
+
+    if action == "scroll":
+        if sx is not None and sy is not None:
+            _post_mouse(5, sx, sy, 0)
+        ev = cg.CGEventCreateScrollWheelEvent(None, 0, 1, int(delta) * 3)
+        if ev:
+            try:
+                cg.CGEventPost(kCGHIDEventTap, ev)
+            finally:
+                cg.CFRelease(ev)
+        return f"Scrolled delta={delta}"
+
+    raise ValueError(f"Unsupported action: {action!r}")
+
+
+# ---------------------------------------------------------------------------
 # Public thread-safe controller
 # ---------------------------------------------------------------------------
 
@@ -857,6 +1226,8 @@ class DesktopController:
         if window_title:
             if os.name == "nt":
                 win = _win_focus_window(window_title)
+            elif sys.platform == "darwin":
+                win = _macos_focus_window(window_title)
             else:
                 win = _linux_focus_window(window_title)
             if win["width"] > 0 and win["height"] > 0:
@@ -869,6 +1240,8 @@ class DesktopController:
 
         if os.name == "nt":
             png_bytes, transform = _win_capture_png(region=resolved_region, max_width=max_width)
+        elif sys.platform == "darwin":
+            png_bytes, transform = _macos_capture_png(region=resolved_region)
         else:
             png_bytes, transform = _linux_capture_png(region=resolved_region)
 
@@ -898,7 +1271,12 @@ class DesktopController:
 
     def list_windows(self, *, focus: str | None = None, limit: int = 40) -> dict[str, Any]:
         if focus:
-            focused = _win_focus_window(focus) if os.name == "nt" else _linux_focus_window(focus)
+            if os.name == "nt":
+                focused = _win_focus_window(focus)
+            elif sys.platform == "darwin":
+                focused = _macos_focus_window(focus)
+            else:
+                focused = _linux_focus_window(focus)
             return {
                 "text": (
                     f"Focused window: {focused['title']!r} "
@@ -907,7 +1285,12 @@ class DesktopController:
                 "windows": [focused],
             }
 
-        windows = _win_list_windows() if os.name == "nt" else _linux_list_windows()
+        if os.name == "nt":
+            windows = _win_list_windows()
+        elif sys.platform == "darwin":
+            windows = _macos_list_windows()
+        else:
+            windows = _linux_list_windows()
         cap = max(1, min(100, int(limit)))
         shown = windows[:cap]
         if not shown:
@@ -966,6 +1349,18 @@ class DesktopController:
 
             if os.name == "nt":
                 summary = _win_perform_action(
+                    action=act,
+                    sx=sx,
+                    sy=sy,
+                    to_sx=to_sx,
+                    to_sy=to_sy,
+                    button=button,
+                    text=text,
+                    keys=keys,
+                    delta=delta,
+                )
+            elif sys.platform == "darwin":
+                summary = _macos_perform_action(
                     action=act,
                     sx=sx,
                     sy=sy,

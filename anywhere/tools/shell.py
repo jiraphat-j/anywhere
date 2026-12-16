@@ -7,6 +7,7 @@ import secrets
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -92,8 +93,16 @@ def detect_available_shells() -> list[str]:
         return available
 
     available = []
-    if shutil.which("bash"):
-        available.append("bash")
+    if sys.platform == "darwin":
+        if shutil.which("zsh"):
+            available.append("zsh")
+        if shutil.which("bash"):
+            available.append("bash")
+    else:
+        if shutil.which("bash"):
+            available.append("bash")
+        if shutil.which("zsh"):
+            available.append("zsh")
     if shutil.which("sh") or Path("/bin/sh").exists():
         available.append("sh")
     if shutil.which("pwsh"):
@@ -112,8 +121,16 @@ def resolve_default_shell(requested: str = "auto") -> str:
         if shutil.which("powershell"):
             return "powershell"
         return "cmd"
+    if sys.platform == "darwin":
+        if shutil.which("zsh"):
+            return "zsh"
+        if shutil.which("bash"):
+            return "bash"
+        return "sh"
     if shutil.which("bash"):
         return "bash"
+    if shutil.which("zsh"):
+        return "zsh"
     return "sh"
 
 
@@ -155,6 +172,20 @@ def resolve_shell_invocation(
             if not binary:
                 raise ValueError("Shell 'bash' was not found in PATH.")
         return "bash", [binary, "-c", command], {"shell": False}
+
+    if resolved == "zsh":
+        if os.name == "nt":
+            git_bash = _find_git_bash()
+            zsh_bin = shutil.which("zsh") or (
+                str(Path(git_bash).with_name("zsh.exe")) if git_bash and Path(git_bash).with_name("zsh.exe").is_file() else None
+            )
+            if not zsh_bin:
+                raise ValueError("Shell 'zsh' was not found on Windows. Use shell='bash', 'wsl', or 'pwsh'.")
+        else:
+            zsh_bin = shutil.which("zsh")
+            if not zsh_bin:
+                raise ValueError("Shell 'zsh' was not found in PATH.")
+        return "zsh", [zsh_bin, "-c", command], {"shell": False}
 
     if resolved == "sh":
         if os.name == "nt":

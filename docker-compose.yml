@@ -3,11 +3,11 @@ services:
     build:
       context: .
       args:
-        UID: ${UID:-1000}
-        GID: ${GID:-1000}
+        UID: ${ANYWHERE_UID:-1000}
+        GID: ${ANYWHERE_GID:-1000}
     container_name: anywhere
     ports:
-      # Bound to loopback so Caddy/Nginx on the VM handles TLS; port 8787 is never exposed directly.
+      # Bound to loopback so Tailscale Funnel or Caddy/Nginx on the host handles TLS; port 8787 is never exposed directly.
       - "127.0.0.1:${ANYWHERE_PORT:-8787}:8787"
     volumes:
       - ${ANYWHERE_WORK_DIR:-./work}:/workspace
@@ -15,10 +15,10 @@ services:
     environment:
       ANYWHERE_MODE: ${ANYWHERE_MODE:-full}
       ANYWHERE_STATE_DIR: /var/lib/anywhere
-      # Option C (VM reverse proxy: Caddy or Nginx):
+      # Host Tailscale Funnel (recommended) or Option C reverse proxy:
       ANYWHERE_TUNNEL: ${ANYWHERE_TUNNEL:-none}
       ANYWHERE_URL: ${ANYWHERE_URL:-}
-      # Quick ephemeral test without a domain (override in .env or shell):
+      # Quick ephemeral test without Tailscale or a domain:
       # ANYWHERE_TUNNEL: cloudflared
     security_opt:
       - no-new-privileges:true

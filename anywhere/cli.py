@@ -86,7 +86,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--shell",
         choices=VALID_SHELLS,
         default=None,
-        help="Default exec_command shell: auto | powershell | pwsh | cmd | bash | wsl | sh (default: auto).",
+        help="Default exec_command shell: auto | powershell | pwsh | cmd | bash | zsh | wsl | sh (default: auto).",
     )
     parser.add_argument(
         "--host",
@@ -104,12 +104,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--tunnel",
         choices=VALID_TUNNELS,
         default=None,
-        help="HTTPS tunnel adapter: none | cloudflared | tailscale (default: none).",
+        help="HTTPS tunnel adapter: none | tailscale | cloudflared (default: none).",
     )
     parser.add_argument(
         "--auto-funnel",
+        dest="auto_funnel",
         action="store_true",
-        help="When using --tunnel tailscale, run `tailscale funnel --bg --https=443 ...` automatically.",
+        default=None,
+        help="When using --tunnel tailscale, configure `tailscale funnel --bg --https=443 ...` automatically (default).",
+    )
+    parser.add_argument(
+        "--no-auto-funnel",
+        dest="auto_funnel",
+        action="store_false",
+        help="When using --tunnel tailscale, skip running `tailscale funnel` automatically (if managed manually/with sudo).",
     )
     parser.add_argument("--url", default=None, help="Public HTTPS origin (e.g. https://vm.example.com) when behind reverse proxy/Tailscale.")
     parser.add_argument("--bearer", default=None, help="Optional static Bearer token for non-OAuth MCP clients.")
@@ -148,7 +156,7 @@ def parse_config(argv: Sequence[str] | None = None) -> tuple[argparse.Namespace,
     bearer = args.bearer if args.bearer is not None else base.bearer_token
     board_file = args.board_file or base.board_file
     allow_insecure = bool(args.allow_insecure_local or base.allow_insecure_local)
-    auto_funnel = bool(args.auto_funnel or base.auto_funnel)
+    auto_funnel = base.auto_funnel if args.auto_funnel is None else bool(args.auto_funnel)
     computer_use = bool(args.computer_use or base.computer_use)
     poll_interval = args.poll_interval if args.poll_interval is not None else base.poll_interval
     state_dir = (
@@ -204,7 +212,7 @@ def _print_banner(
         print(
             _c(
                 "33",
-                "  HTTPS URL : none configured (pass --tunnel cloudflared or --url https://... for Gemini App)",
+                "  HTTPS URL : none configured (pass --tunnel tailscale, --tunnel cloudflared, or --url https://... for Gemini App)",
             )
         )
     if oauth is not None:
@@ -365,7 +373,7 @@ def _handle_slash_command(
 
     if cmd == "/pair":
         if oauth is None:
-            print(_c("33", "OAuth is inactive (no HTTPS issuer). Start with --tunnel cloudflared or --url https://..."))
+            print(_c("33", "OAuth is inactive (no HTTPS issuer). Start with --tunnel tailscale, --tunnel cloudflared, or --url https://..."))
             return True
         manual = False
         label: str | None = None
@@ -854,7 +862,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif not cfg.bearer_token:
             raise TunnelError(
                 "No HTTPS endpoint or --bearer token configured. "
-                "Use `--tunnel cloudflared`, `--tunnel tailscale`, `--url https://...`, "
+                "Use `--tunnel tailscale`, `--tunnel cloudflared`, `--url https://...`, "
                 "or `--bearer <token> --allow-insecure-local`."
             )
     except TunnelError as exc:

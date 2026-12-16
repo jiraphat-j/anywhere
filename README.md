@@ -8,8 +8,8 @@ Zero-dependency Python MCP + Gemini App OAuth bridge for running AI coding agent
 - **Full OpenCode-style AI-Agent capabilities (`full` mode by default):**
   - Explore & read (multimodal): `read_file` (text, PNG/JPG/WebP/GIF/BMP images, WAV/MP3/OGG audio, PDFs, `.docx`/`.xlsx`/`.pptx`, `.zip`/`.tar.*`), `list_dir`, `glob_files` (newest-first globbing), `search_files` (`ripgrep` with Python fallback), and `web_fetch` (SSRF-hardened doc fetcher).
   - Edit & plan: `write_file`, `edit_file`, `apply_patch` (multi-file OpenCode/Codex `*** Begin Patch` patches), `manage_file` (move/delete), and `todo_list` (persistent checklist).
-  - Execute across shells: `exec_command` + `process_io` with foreground/background sessions and selectable `shell` (`pwsh`, `powershell`, `bash` via Git Bash/Linux, `wsl`, `cmd`, `sh`).
-  - **Opt-in Computer Use (`--computer-use`):** `screen_capture`, `list_windows`, and `desktop_action` (native Win32 `ctypes` on Windows; `scrot`/`grim` + `xdotool`/`wmctrl` on Linux/Kali). Toggle live with `/desktop on|off`.
+  - Execute across shells: `exec_command` + `process_io` with foreground/background sessions and selectable `shell` (`pwsh`, `powershell`, `bash`, `zsh`, `wsl`, `cmd`, `sh`).
+  - **Opt-in Computer Use (`--computer-use`):** `screen_capture`, `list_windows`, and `desktop_action` (native Win32 `ctypes` on Windows; `screencapture` + CoreGraphics/`System Events` on macOS; `scrot`/`grim`/`spectacle`/`gnome-screenshot` + `xdotool`/`wmctrl` on Linux). Toggle live with `/desktop on|off`.
 - **Real-time multi-AI awareness:**
   - Every `read_file` and `list_dir` response includes live file timestamps (`modified` ISO UTC + relative age like `3s ago`), `sha256`, `last_actor`, and workspace `rev`.
   - Background watcher captures both tool edits and external/script edits automatically.
@@ -35,64 +35,81 @@ Zero-dependency Python MCP + Gemini App OAuth bridge for running AI coding agent
 
 ---
 
-## Quick Start (Default Setup)
+## Quick Start (Recommended: Tailscale Funnel — Pair Once)
 
-### Step 1 — Clone & Set Up (One-Time)
+Using **Tailscale Funnel** gives your machine or VM a **permanent `https://<node>.ts.net` URL**, so your OAuth pairing stays saved in `~/.anywhere/<workspace-hash>/oauth.json` and you never need to re-register in Gemini after restarts. *(No Tailscale? Use `--tunnel cloudflared` for quick ephemeral tests or `--url https://...` with Caddy/Nginx.)*
 
-**Windows (PowerShell):**
+> [!IMPORTANT]
+> Enable **MagicDNS** and **HTTPS Certificates** + **Funnel** once for your tailnet at [login.tailscale.com/admin/dns](https://login.tailscale.com/admin/dns). If Funnel is not enabled yet, Anywhere prints the exact Tailscale activation link for you to click.
+
+### Step 1 — Clone & Set Up by Platform (One-Time)
+
+**Windows 10/11 / Windows Server (PowerShell):**
 ```powershell
 git clone https://github.com/jiraphat-j/anywhere.git
 cd anywhere
 python -m pip install -e .
 
-# Optional: instant HTTPS tunnel without a domain
-winget install Cloudflare.cloudflared
+# Install Tailscale (then sign in from the system tray icon)
+winget install Tailscale.Tailscale
 ```
+*(If `anywhere` is not recognized after `pip install`, your Python `Scripts\` folder is not in `PATH` — run `python -m anywhere ...` from inside the repo, or set `$env:PYTHONPATH="C:\path\to\anywhere"; python -m anywhere ...` from any folder.)*
 
-**Kali Linux / Debian / Ubuntu (recommended no-pip setup to avoid PEP 668 errors):**
+**macOS (Apple Silicon & Intel):**
 ```sh
 git clone https://github.com/jiraphat-j/anywhere.git ~/anywhere
-echo "alias anywhere='PYTHONPATH=~/anywhere python3 -m anywhere'" >> ~/.zshrc   # use ~/.bashrc for bash
-source ~/.zshrc                                                               # or source ~/.bashrc
+python3 -m pip install -e ~/anywhere    # or: python3 -m venv .venv && source .venv/bin/activate && pip install -e .
 
-# Optional: fast search + --computer-use GUI helpers + cloudflared
-sudo apt-get update && sudo apt-get install -y ripgrep xdotool wmctrl scrot
-curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
-sudo install -m 755 /tmp/cloudflared /usr/local/bin/cloudflared && rm -f /tmp/cloudflared
+# Install Tailscale (Mac App Store app or Homebrew cask; Anywhere auto-detects Tailscale.app)
+brew install --cask tailscale           # open Tailscale and sign in
+# Optional: brew install ripgrep
 ```
-*(Note: on Kali/Debian you can also install via `pip3 install --user --break-system-packages --no-build-isolation -e ~/anywhere`, or run one-off with `PYTHONPATH=~/anywhere python3 -m anywhere ...`. On macOS/Linux virtualenvs, `pip install -e .` works directly.)*
+*(For `--computer-use` on macOS, grant **Screen & System Audio Recording** and **Accessibility** to your terminal in **System Settings → Privacy & Security**.)*
 
-### Step 2 — Run on Any Workspace Folder
+**Linux — Any Distro (Kali, Ubuntu, Debian, Fedora, Arch):**
+Modern Linux distros block system-wide `pip` via PEP 668. Use a shell alias with `PYTHONPATH` so nothing touches system Python:
+```sh
+git clone https://github.com/jiraphat-j/anywhere.git ~/anywhere
+echo "alias anywhere='PYTHONPATH=~/anywhere python3 -m anywhere'" >> ~/.bashrc   # use ~/.zshrc on Kali/zsh
+source ~/.bashrc                                                              # or source ~/.zshrc
 
-Quick test with an ephemeral Cloudflare HTTPS tunnel:
+# Install Tailscale and allow non-root Funnel control once:
+curl -fsSL https://tailscale.com/install.sh | sh
+sudo tailscale up
+sudo tailscale set --operator=$USER
+```
+Optional `ripgrep` (faster code search) + `--computer-use` GUI packages:
+- **Debian / Ubuntu / Kali:** `sudo apt-get update && sudo apt-get install -y ripgrep xdotool wmctrl scrot`
+- **Fedora / RHEL:** `sudo dnf install -y ripgrep xdotool wmctrl scrot`
+- **Arch / Manjaro:** `sudo pacman -S --needed ripgrep xdotool wmctrl scrot`
+
+### Step 2 — Start Anywhere on Any Workspace Folder
 
 ```sh
-# Works on Windows PowerShell, Kali, Linux, and macOS
+# Works identically on Windows PowerShell, macOS, and Linux:
+anywhere /path/to/your/project --tunnel tailscale
+
+# Enable opt-in Computer Use (screen capture, window list, mouse/keyboard):
+anywhere /path/to/your/project --tunnel tailscale --computer-use
+```
+
+*(Anywhere configures `tailscale funnel --bg --https=443` automatically and verifies `https://<node>.ts.net/health`. Pass `--no-auto-funnel` if you prefer managing `tailscale funnel` manually with `sudo`.)*
+
+**Alternative tunnels:**
+```sh
+# Ephemeral Cloudflare Quick Tunnel (no Tailscale account needed, URL changes every restart)
 anywhere /path/to/your/project --tunnel cloudflared
 
-# Enable opt-in Computer Use (screen capture, window list, mouse/keyboard)
-anywhere /path/to/your/project --tunnel cloudflared --computer-use
-```
-*(Windows example: `anywhere C:\path\to\your\project --tunnel cloudflared --shell pwsh`.)*
-
-**Recommended for daily use (Stable URL — pair once, never re-register):**
-
-```sh
-# Tailscale Funnel (permanent HTTPS URL, zero domain setup)
-anywhere /path/to/your/project --tunnel tailscale --auto-funnel
-
-# Or your own domain + Caddy/Nginx reverse proxy (Option C VM setup)
+# Own domain + Caddy/Nginx reverse proxy (Option C VM setup)
 anywhere /path/to/your/project --url https://your-vm.example.com
 ```
 
 ### Step 3 — Connect Gemini App
 
-1. When using `--tunnel cloudflared`, wait for the startup banner to print `verified reachable` before connecting.
-2. Copy the printed **MCP URL** (e.g. `https://....trycloudflare.com/mcp`) and **Pairing code** (`XXXX-XXXX-XXXX`) into your Gemini Custom App.
-3. Pairing persistence:
-   - **Stable URL (`--url`, Tailscale Funnel, or Named Cloudflare Tunnel):** Pair **once** — OAuth clients and 30-day refresh tokens are saved in `~/.anywhere/<workspace-hash>/oauth.json` and survive restarts.
-   - **Quick Tunnel (`--tunnel cloudflared`):** Great for quick tests, but Cloudflare generates a new random `*.trycloudflare.com` URL on every restart, requiring you to update the MCP URL and pair again.
-4. Live `[http]` and `[mcp]` request logs print directly in the terminal for easy troubleshooting.
+1. Wait for the startup banner to print `verified reachable` (first-time Tailscale HTTPS certificate provisioning can take ~10–15 seconds).
+2. Copy the printed **MCP URL** (`https://<your-node>.ts.net/mcp`) and **Pairing code** (`XXXX-XXXX-XXXX`) into your Gemini Custom App.
+3. With **Tailscale Funnel** or `--url`, you only pair **once** — OAuth credentials persist across restarts in `~/.anywhere/<workspace-hash>/oauth.json`. *(Only ephemeral `--tunnel cloudflared` changes hostname on restart.)*
+4. Live `[http]` and `[mcp]` request logs print in your terminal for easy troubleshooting.
 
 ### Permission Modes
 
@@ -106,21 +123,33 @@ Switch at startup (`--mode ro|edit|full`) or live in the CLI (`/mode ro|edit|ful
 
 ## Docker / Container Quick Start
 
-Mount any host workspace folder (e.g. `./work`) and start immediately with a quick Cloudflare tunnel:
+### Recommended: Docker + Host Tailscale Funnel (Permanent URL)
 
-**Linux / macOS:**
-```sh
-ANYWHERE_TUNNEL=cloudflared docker compose up --build
-```
+Keep the container unprivileged on `127.0.0.1:8787` and let Tailscale on your host (Windows, macOS, or Linux) provide permanent HTTPS:
 
-**Windows PowerShell:**
-```powershell
-$env:ANYWHERE_TUNNEL="cloudflared"; docker compose up --build
-```
+1. Create the workspace directory first (on Linux, letting Docker auto-create `./work` makes it `root`-owned):
+   ```sh
+   mkdir -p work
+   ```
+2. Route Funnel on your host to the container port:
+   ```sh
+   tailscale funnel --bg --https=443 http://127.0.0.1:8787
+   ```
+3. Start the container with your Tailscale HTTPS URL (`<node>.ts.net`, printed by `tailscale status`):
+   - **Linux / macOS:**
+     ```sh
+     ANYWHERE_UID=$(id -u) ANYWHERE_GID=$(id -g) ANYWHERE_URL=https://your-node.ts.net docker compose up -d --build
+     ```
+   - **Windows PowerShell:**
+     ```powershell
+     $env:ANYWHERE_URL="https://your-node.ts.net"; docker compose up -d --build
+     ```
+4. Read the pairing code from logs: `docker logs anywhere`.
 
-*(Note: `docker-compose.yml` defaults `ANYWHERE_TUNNEL=none` so Option C domain deployments work out of the box.)*
+### Quick Throwaway Docker Test (No Tailscale or Domain)
 
-Check `docker logs anywhere` to see your HTTPS MCP URL (`https://<id>.trycloudflare.com/mcp`), `verified reachable` status, and one-time pairing code (`XXXX-XXXX-XXXX`).
+- **Linux / macOS:** `ANYWHERE_TUNNEL=cloudflared docker compose up --build`
+- **Windows PowerShell:** `$env:ANYWHERE_TUNNEL="cloudflared"; docker compose up --build`
 
 Or run directly with `docker run`:
 
@@ -128,6 +157,21 @@ Or run directly with `docker run`:
 docker build -t anywhere .
 docker run --rm -it -p 127.0.0.1:8787:8787 -v "$(pwd)/work:/workspace" anywhere --tunnel cloudflared
 ```
+
+---
+
+## Common Cross-Platform Issues & Fixes
+
+| Platform | Symptom / Pitfall | Fix |
+| --- | --- | --- |
+| **All** | `No module named anywhere` | Run `pip install -e .` from repo, or set `PYTHONPATH=/path/to/anywhere` (or use the `alias anywhere=...` above). |
+| **Linux (any distro)** | `externally-managed-environment` (PEP 668) on `pip` | Use `alias anywhere='PYTHONPATH=~/anywhere python3 -m anywhere'` — zero system Python edits needed. |
+| **Linux (Tailscale)** | `Access denied` when running `tailscale funnel` | Run once: `sudo tailscale set --operator=$USER` (or run `sudo tailscale funnel ...` manually and pass `--no-auto-funnel`). |
+| **Linux (Wayland)** | `--computer-use` clicks fail (`xdotool` requires X11) | Log into an X11 session, or use headless `Xvfb :99 -screen 0 1280x720x24` + `DISPLAY=:99`. |
+| **Linux (Docker)** | `bash: UID: readonly variable` or root-owned `./work` | Run `mkdir -p work` before `docker compose up` and use `ANYWHERE_UID=$(id -u) ANYWHERE_GID=$(id -g)` (never `export UID=`). |
+| **macOS** | `tailscale: command not found` / Screen Recording denied | Anywhere auto-detects `/Applications/Tailscale.app/Contents/MacOS/Tailscale`; allow your terminal under **Privacy & Security → Screen Recording & Accessibility** for `--computer-use`. |
+| **Windows** | `anywhere` not recognized after `pip install` / old PowerShell | Use `python -m anywhere ...` or add Python's `Scripts\` folder to `PATH`; install **PowerShell 7** (`winget install Microsoft.PowerShell`) or Git Bash for `--shell bash`. |
+| **Any (`cloudflared`)** | Gemini says *"it can't be reached"* / resets pairing | Wait for `verified reachable` before pasting the MCP URL, or switch to `--tunnel tailscale` for a permanent URL. |
 
 ---
 
@@ -175,9 +219,9 @@ Prefer **Kali Linux** for Linux VMs? See [deploy/kali/KALI_SETUP.md](deploy/kali
 
 ## Connecting Gemini App (Custom App)
 
-1. Start `anywhere` with `--tunnel cloudflared` (or a stable URL via `--url https://...` / `--tunnel tailscale --auto-funnel`).
-2. Wait for `verified reachable` (when using `--tunnel cloudflared`), then copy the printed **MCP URL** and **Pairing code** (`XXXX-XXXX-XXXX`).
-3. In Gemini App, create a Custom App pointing to that MCP URL and complete OAuth approval by entering the Pairing code. With a stable URL, you only pair **once** across restarts (credentials persist in `~/.anywhere/<workspace-hash>/oauth.json`).
+1. Start `anywhere` with `--tunnel tailscale` (recommended permanent URL), `--url https://...`, or `--tunnel cloudflared`.
+2. Wait for `verified reachable`, then copy the printed **MCP URL** and **Pairing code** (`XXXX-XXXX-XXXX`).
+3. In Gemini App, create a Custom App pointing to that MCP URL and complete OAuth approval by entering the Pairing code. With Tailscale Funnel or `--url`, you only pair **once** across restarts (credentials persist in `~/.anywhere/<workspace-hash>/oauth.json`).
 4. To connect a **second AI / chat**, run `/pair gemini-2` in the `anywhere` CLI (or pass distinct `agent: "gemini-1"` / `agent: "gemini-2"` arguments on tool calls).
 
 ### How Two AIs Collaborate on One Folder

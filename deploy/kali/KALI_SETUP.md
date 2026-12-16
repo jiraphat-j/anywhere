@@ -6,7 +6,7 @@ This guide covers running **Anywhere** on a **Kali Linux VM** — both for **Opt
 
 ## 1. Install Prerequisites on Kali Linux
 
-Kali includes `python3` (3.11+) and `git` by default. Clone the repo, install `ripgrep` plus the X11 GUI helpers if you plan to use `--computer-use`, and optionally install `cloudflared` for instant HTTPS tunnels:
+Kali includes `python3` (3.11+) and `git` by default. Clone the repo, install `ripgrep` plus the X11 GUI helpers if you plan to use `--computer-use`, and install Tailscale for a permanent HTTPS URL:
 
 ```sh
 git clone https://github.com/jiraphat-j/anywhere.git ~/anywhere
@@ -16,26 +16,27 @@ sudo apt-get install -y ripgrep git
 # Optional: required only if using --computer-use on X11
 sudo apt-get install -y xdotool wmctrl scrot
 
-# Optional: instant HTTPS tunnel without a domain
-curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
-sudo install -m 755 /tmp/cloudflared /usr/local/bin/cloudflared && rm -f /tmp/cloudflared
+# Recommended: permanent HTTPS URL via Tailscale Funnel (pair once)
+curl -fsSL https://tailscale.com/install.sh | sh
+sudo tailscale up
+sudo tailscale set --operator=$USER
 ```
 
 Run Anywhere from any folder without modifying Kali's system Python (recommended — avoids PEP 668 `--break-system-packages`):
 
 ```sh
-# Add a shell alias once (use ~/.bashrc if running bash)
+# Add a shell alias once (Kali uses zsh by default; use ~/.bashrc for bash)
 echo "alias anywhere='PYTHONPATH=~/anywhere python3 -m anywhere'" >> ~/.zshrc
 source ~/.zshrc
 
 # Now run from any working directory:
-anywhere ~/workspace --tunnel cloudflared
+anywhere ~/workspace --tunnel tailscale
 ```
 
-Or run one-off without an alias via `PYTHONPATH` (or `cd /opt/anywhere`):
+Or run one-off without an alias via `PYTHONPATH`:
 
 ```sh
-PYTHONPATH=~/anywhere python3 -m anywhere ~/workspace --tunnel cloudflared
+PYTHONPATH=~/anywhere python3 -m anywhere ~/workspace --tunnel tailscale
 ```
 
 ---
@@ -68,8 +69,7 @@ For a persistent Kali VM with your own domain (`vm.example.com`):
 Run Anywhere inside your logged-in Kali XFCE terminal so `DISPLAY` (usually `:0` or `:10.0`) is inherited automatically:
 
 ```sh
-cd /opt/anywhere
-python3 -m anywhere /home/kali/workspace --tunnel cloudflared --computer-use
+PYTHONPATH=~/anywhere python3 -m anywhere ~/workspace --tunnel tailscale --computer-use
 ```
 
 If starting via SSH while your XFCE session is open on `:0`:
