@@ -19,6 +19,22 @@ Zero-dependency Python MCP + Gemini App OAuth bridge for running AI coding agent
 
 ---
 
+## Screenshots
+
+### Windows PowerShell (Multi-Shell, Multimodal & Live `/steer`)
+![Anywhere on Windows PowerShell](docs/images/windows-powershell.jpg)
+
+### Gemini Custom App & OAuth 2.0 Pairing
+![Gemini App OAuth Setup and Approval](docs/images/gemini-oauth-setup.jpg)
+
+### Kali Linux VM (Option C `systemd` + `anywhere ctl`)
+![Anywhere on Kali Linux VM](docs/images/kali-linux-vm.jpg)
+
+### Docker on VM (`docker compose` + `docker exec`)
+![Anywhere in Docker Compose](docs/images/docker-vm.jpg)
+
+---
+
 ## Quick Start (Any VM or Local Machine)
 
 Run directly from source in any folder (no `pip install` needed):
