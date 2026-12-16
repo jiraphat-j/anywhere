@@ -6,16 +6,29 @@
 
 ## 1. Quick Start on Your Windows PC
 
-Run directly in PowerShell inside any folder you want an AI agent to work on:
+Clone and install once so `anywhere` works from any folder (including `C:\Windows\system32` or your project directories):
+
+```powershell
+git clone https://github.com/jiraphat-j/anywhere.git
+cd anywhere
+python -m pip install -e .
+
+# Optional: instant HTTPS tunnel without a domain
+winget install Cloudflare.cloudflared
+```
+
+Then run in PowerShell targeting any folder you want an AI agent to work on:
 
 ```powershell
 # Instant HTTPS tunnel via Cloudflare
-python -m anywhere C:\path\to\your\work --tunnel cloudflared
+anywhere C:\path\to\your\work --tunnel cloudflared
 
 # Or specify PowerShell / Git Bash as default exec_command shell
-python -m anywhere C:\path\to\your\work --tunnel cloudflared --shell pwsh
-python -m anywhere C:\path\to\your\work --tunnel cloudflared --shell bash
+anywhere C:\path\to\your\work --tunnel cloudflared --shell pwsh
+anywhere C:\path\to\your\work --tunnel cloudflared --shell bash
 ```
+
+*(Prefer not to `pip install`? Set `PYTHONPATH` once in your session: `$env:PYTHONPATH="C:\path\to\anywhere"; python -m anywhere C:\path\to\your\work --tunnel cloudflared`.)*
 
 > [!TIP]
 > Regardless of `--shell`, AI agents can override `shell` per tool call (`"powershell"`, `"pwsh"`, `"bash"`, `"wsl"`, `"cmd"`, `"sh"`), so one Gemini agent can run PowerShell commands and Linux bash pipelines (`grep`, `awk`, `bash -lc ...`) on the same Windows workspace.

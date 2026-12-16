@@ -6,20 +6,36 @@ This guide covers running **Anywhere** on a **Kali Linux VM** — both for **Opt
 
 ## 1. Install Prerequisites on Kali Linux
 
-Kali includes `python3` (3.11+) and `git` by default. Install `ripgrep` plus the X11 GUI helpers if you plan to use `--computer-use`:
+Kali includes `python3` (3.11+) and `git` by default. Clone the repo, install `ripgrep` plus the X11 GUI helpers if you plan to use `--computer-use`, and optionally install `cloudflared` for instant HTTPS tunnels:
 
 ```sh
+git clone https://github.com/jiraphat-j/anywhere.git ~/anywhere
+
 sudo apt-get update
 sudo apt-get install -y ripgrep git
 # Optional: required only if using --computer-use on X11
 sudo apt-get install -y xdotool wmctrl scrot
+
+# Optional: instant HTTPS tunnel without a domain
+curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
+sudo install -m 755 /tmp/cloudflared /usr/local/bin/cloudflared && rm -f /tmp/cloudflared
 ```
 
-Run Anywhere directly from the cloned repo without modifying Kali's system Python (recommended — avoids PEP 668 `--break-system-packages`):
+Run Anywhere from any folder without modifying Kali's system Python (recommended — avoids PEP 668 `--break-system-packages`):
 
 ```sh
-cd /opt/anywhere
-python3 -m anywhere /home/kali/workspace --tunnel cloudflared
+# Add a shell alias once (use ~/.bashrc if running bash)
+echo "alias anywhere='PYTHONPATH=~/anywhere python3 -m anywhere'" >> ~/.zshrc
+source ~/.zshrc
+
+# Now run from any working directory:
+anywhere ~/workspace --tunnel cloudflared
+```
+
+Or run one-off without an alias via `PYTHONPATH` (or `cd /opt/anywhere`):
+
+```sh
+PYTHONPATH=~/anywhere python3 -m anywhere ~/workspace --tunnel cloudflared
 ```
 
 ---
@@ -41,8 +57,6 @@ For a persistent Kali VM with your own domain (`vm.example.com`):
    ```
 4. Front `127.0.0.1:8787` with [deploy/Caddyfile](../Caddyfile) or [deploy/nginx.conf](../nginx.conf) (both block `/_admin*` with `404`), and pair via:
    ```sh
-   ANYWHERE_STATE_DIR=/var/lib/anywhere python3 /opt/anywhere/anywhere/cli.py ctl pair gemini-1
-   # or from /opt/anywhere:
    PYTHONPATH=/opt/anywhere ANYWHERE_STATE_DIR=/var/lib/anywhere python3 -m anywhere ctl pair gemini-1
    ```
 

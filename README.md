@@ -35,30 +35,70 @@ Zero-dependency Python MCP + Gemini App OAuth bridge for running AI coding agent
 
 ---
 
-## Quick Start (Any VM or Local Machine)
+## Quick Start (Default Setup)
 
-Run directly from source in any folder (no `pip install` needed):
+### Step 1 — Clone & Set Up (One-Time)
 
-```sh
-# 1. Start in your project directory with an instant Cloudflare HTTPS tunnel
-python3 -m anywhere --tunnel cloudflared
+**Windows (PowerShell):**
+```powershell
+git clone https://github.com/jiraphat-j/anywhere.git
+cd anywhere
+python -m pip install -e .
 
-# 2. Or use your own HTTPS ingress (Caddy, Nginx, Tailscale Funnel, Cloud Run)
-python3 -m anywhere --url https://your-vm.example.com
+# Optional: instant HTTPS tunnel without a domain
+winget install Cloudflare.cloudflared
 ```
 
-Or install into your Python environment to get the `anywhere` command:
+**Kali Linux / Debian / Ubuntu (recommended no-pip setup to avoid PEP 668 errors):**
+```sh
+git clone https://github.com/jiraphat-j/anywhere.git ~/anywhere
+echo "alias anywhere='PYTHONPATH=~/anywhere python3 -m anywhere'" >> ~/.zshrc   # use ~/.bashrc for bash
+source ~/.zshrc                                                               # or source ~/.bashrc
+
+# Optional: fast search + --computer-use GUI helpers + cloudflared
+sudo apt-get update && sudo apt-get install -y ripgrep xdotool wmctrl scrot
+curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
+sudo install -m 755 /tmp/cloudflared /usr/local/bin/cloudflared && rm -f /tmp/cloudflared
+```
+*(Note: on Kali/Debian you can also install via `pip3 install --user --break-system-packages --no-build-isolation -e ~/anywhere`, or run one-off with `PYTHONPATH=~/anywhere python3 -m anywhere ...`. On macOS/Linux virtualenvs, `pip install -e .` works directly.)*
+
+### Step 2 — Run on Any Workspace Folder
+
+Quick test with an ephemeral Cloudflare HTTPS tunnel:
 
 ```sh
-pip install -e .
-anywhere --tunnel cloudflared
+# Works on Windows PowerShell, Kali, Linux, and macOS
+anywhere /path/to/your/project --tunnel cloudflared
+
+# Enable opt-in Computer Use (screen capture, window list, mouse/keyboard)
+anywhere /path/to/your/project --tunnel cloudflared --computer-use
 ```
+*(Windows example: `anywhere C:\path\to\your\project --tunnel cloudflared --shell pwsh`.)*
+
+**Recommended for daily use (Stable URL — pair once, never re-register):**
+
+```sh
+# Tailscale Funnel (permanent HTTPS URL, zero domain setup)
+anywhere /path/to/your/project --tunnel tailscale --auto-funnel
+
+# Or your own domain + Caddy/Nginx reverse proxy (Option C VM setup)
+anywhere /path/to/your/project --url https://your-vm.example.com
+```
+
+### Step 3 — Connect Gemini App
+
+1. When using `--tunnel cloudflared`, wait for the startup banner to print `verified reachable` before connecting.
+2. Copy the printed **MCP URL** (e.g. `https://....trycloudflare.com/mcp`) and **Pairing code** (`XXXX-XXXX-XXXX`) into your Gemini Custom App.
+3. Pairing persistence:
+   - **Stable URL (`--url`, Tailscale Funnel, or Named Cloudflare Tunnel):** Pair **once** — OAuth clients and 30-day refresh tokens are saved in `~/.anywhere/<workspace-hash>/oauth.json` and survive restarts.
+   - **Quick Tunnel (`--tunnel cloudflared`):** Great for quick tests, but Cloudflare generates a new random `*.trycloudflare.com` URL on every restart, requiring you to update the MCP URL and pair again.
+4. Live `[http]` and `[mcp]` request logs print directly in the terminal for easy troubleshooting.
 
 ### Permission Modes
 
-- `full` *(default)*: read + search + write/edit/delete + `exec_command` & `process_io`
-- `edit`: read + search + write/edit/delete (no shell commands)
-- `ro`: read + search + `workspace_changes` + `agent_board` only
+- `full` *(default)*: read + search + write/edit/patch/delete + `exec_command` & `process_io` + `web_fetch` + `todo_list` + `operator_queue` (plus `screen_capture`, `list_windows`, `desktop_action` when `--computer-use` is enabled)
+- `edit`: read + search + write/edit/patch/delete + `web_fetch` + `todo_list` + `operator_queue` (no shell commands; read-only `screen_capture`/`list_windows` only if `--computer-use` is enabled)
+- `ro`: read + search + `workspace_changes` + `agent_board` + `operator_queue` (plus `screen_capture`/`list_windows` only if `--computer-use` is enabled)
 
 Switch at startup (`--mode ro|edit|full`) or live in the CLI (`/mode ro|edit|full`).
 
@@ -66,13 +106,21 @@ Switch at startup (`--mode ro|edit|full`) or live in the CLI (`/mode ro|edit|ful
 
 ## Docker / Container Quick Start
 
-Mount any host workspace folder (e.g. `./work` containing `.py` and `.txt` files) and start immediately:
+Mount any host workspace folder (e.g. `./work`) and start immediately with a quick Cloudflare tunnel:
 
+**Linux / macOS:**
 ```sh
-docker compose up --build
+ANYWHERE_TUNNEL=cloudflared docker compose up --build
 ```
 
-Check `docker logs anywhere` to see your HTTPS MCP URL (`https://<id>.trycloudflare.com/mcp`) and one-time pairing code (`XXXX-XXXX-XXXX`).
+**Windows PowerShell:**
+```powershell
+$env:ANYWHERE_TUNNEL="cloudflared"; docker compose up --build
+```
+
+*(Note: `docker-compose.yml` defaults `ANYWHERE_TUNNEL=none` so Option C domain deployments work out of the box.)*
+
+Check `docker logs anywhere` to see your HTTPS MCP URL (`https://<id>.trycloudflare.com/mcp`), `verified reachable` status, and one-time pairing code (`XXXX-XXXX-XXXX`).
 
 Or run directly with `docker run`:
 
@@ -127,9 +175,9 @@ Prefer **Kali Linux** for Linux VMs? See [deploy/kali/KALI_SETUP.md](deploy/kali
 
 ## Connecting Gemini App (Custom App)
 
-1. Start `anywhere` with `--tunnel cloudflared` (or `--url https://...` / `--tunnel tailscale`).
-2. Copy the printed **MCP URL** (e.g. `https://....trycloudflare.com/mcp`) and **Pairing code** (`XXXX-XXXX-XXXX`).
-3. In Gemini App, create a Custom App pointing to that MCP URL and complete OAuth approval by entering the Pairing code.
+1. Start `anywhere` with `--tunnel cloudflared` (or a stable URL via `--url https://...` / `--tunnel tailscale --auto-funnel`).
+2. Wait for `verified reachable` (when using `--tunnel cloudflared`), then copy the printed **MCP URL** and **Pairing code** (`XXXX-XXXX-XXXX`).
+3. In Gemini App, create a Custom App pointing to that MCP URL and complete OAuth approval by entering the Pairing code. With a stable URL, you only pair **once** across restarts (credentials persist in `~/.anywhere/<workspace-hash>/oauth.json`).
 4. To connect a **second AI / chat**, run `/pair gemini-2` in the `anywhere` CLI (or pass distinct `agent: "gemini-1"` / `agent: "gemini-2"` arguments on tool calls).
 
 ### How Two AIs Collaborate on One Folder
