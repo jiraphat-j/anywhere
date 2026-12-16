@@ -1,0 +1,24 @@
+[Unit]
+Description=Anywhere AI-Agent MCP + Gemini OAuth Bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=anywhere
+Group=anywhere
+EnvironmentFile=/etc/anywhere.env
+WorkingDirectory=/srv/workspace
+ExecStart=/usr/bin/python3 -m anywhere --headless
+Restart=on-failure
+RestartSec=3
+
+# Hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/workspace /var/lib/anywhere
+
+[Install]
+WantedBy=multi-user.target

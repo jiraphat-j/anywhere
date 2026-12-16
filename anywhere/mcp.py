@@ -1,0 +1,1003 @@
+"""MCP JSON-RPC 2.0 dispatcher, tool schemas, and live multi-AI update piggybacking."""
+
+from __future__ import annotations
+
+import platform
+import sys
+import threading
+from typing import Any, Callable
+
+from . import __version__
+from .board import MarkdownBoard
+from .config import VALID_SHELLS, Config, PermissionMode
+from .queue import OperatorQueue
+from .tools.desktop import DesktopController
+from .tools.files import edit_file, list_dir, manage_file, read_file, write_file
+from .tools.patch import apply_patch
+from .tools.search import glob_files, search_files
+from .tools.shell import ProcessManager
+from .tools.todo import VALID_TODO_PRIORITIES, VALID_TODO_STATUSES, TodoStore
+from .tools.web import web_fetch
+from .watcher import WorkspaceWatcher, format_relative_age
+from .workspace import Workspace
+
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2025-06-18", "2025-11-25")
+
+RO_TOOLS = (
+    "read_file",
+    "list_dir",
+    "search_files",
+    "glob_files",
+    "workspace_changes",
+    "agent_board",
+    "operator_queue",
+    "todo_list",
+    "web_fetch",
+)
+EDIT_TOOLS = ("write_file", "edit_file", "apply_patch", "manage_file")
+FULL_TOOLS = ("exec_command", "process_io")
+DESKTOP_RO_TOOLS = ("screen_capture", "list_windows")
+DESKTOP_FULL_TOOLS = ("desktop_action",)
+
+MODE_ALLOWED_TOOLS: dict[PermissionMode, frozenset[str]] = {
+    "ro": frozenset(RO_TOOLS),
+    "edit": frozenset(RO_TOOLS + EDIT_TOOLS),
+    "full": frozenset(RO_TOOLS + EDIT_TOOLS + FULL_TOOLS),
+}
+
+_AGENT_PARAM = {
+    "type": "string",
+    "description": "Optional agent/chat identifier (e.g. 'gemini-1', 'reviewer') for multi-AI attribution and live updates.",
+}
+
+
+def _schema(properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
+    props = dict(properties)
+    props["agent"] = _AGENT_PARAM
+    return {
+        "type": "object",
+        "properties": props,
+        "required": required or [],
+        "additionalProperties": False,
+    }
+
+
+TOOL_SPECS: dict[str, dict[str, Any]] = {
+    "read_file": {
+        "name": "read_file",
+        "description": (
+            "Read a file in the workspace. Supports text files (with line numbers), images (PNG/JPG/WebP/GIF/BMP), "
+            "audio (WAV/MP3/OGG), PDFs, Office docs (.docx/.xlsx/.pptx), and archives (.zip/.tar.*), "
+            "plus live metadata (modified timestamp, relative age, last actor, sha256, and workspace rev)."
+        ),
+        "inputSchema": _schema(
+            {
+                "path": {"type": "string", "description": "Workspace-relative (or approved absolute) file path."},
+                "start_line": {"type": "integer", "minimum": 1, "description": "1-based start line (default 1)."},
+                "end_line": {"type": "integer", "minimum": 1, "description": "1-based inclusive end line."},
+                "max_bytes": {"type": "integer", "minimum": 512, "maximum": 262144, "description": "Maximum bytes to return (default 65536)."},
+            },
+            required=["path"],
+        ),
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+    },
+    "list_dir": {
+        "name": "list_dir",
+        "description": "List files and directories with sizes, latest modified timestamps, and last actor.",
+        "inputSchema": _schema(
+            {
+                "path": {"type": "string", "description": "Directory path (default '.')."},
+                "recursive": {"type": "boolean", "description": "Recursively list files (default false)."},
+                "max_entries": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "Max entries to return (default 200)."},
+            }
+        ),
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+    },
+    "search_files": {
+        "name": "search_files",
+        "description": "Search code and text files in the workspace (ripgrep when present, Python fallback), including file modified timestamps.",
+        "inputSchema": _schema(
+            {
+                "query": {"type": "string", "description": "Literal substring or regex pattern to search for."},
+                "path": {"type": "string", "description": "Subdirectory or file to search (default '.')."},
+                "glob": {"type": "string", "description": "Optional filename/path glob filter (e.g. '*.py')."},
+                "regex": {"type": "boolean", "description": "Treat query as regex (default false)."},
+                "case_sensitive": {"type": "boolean", "description": "Case-sensitive search (default false)."},
+                "max_results": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum matches (default 100)."},
+            },
+            required=["query"],
+        ),
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+    },
+    "workspace_changes": {
+        "name": "workspace_changes",
+        "description": (
+            "See real-time file creations, edits, and deletions across the workspace (including external/shell changes), "
+            "with exact timestamps, sha256, and actor. Supports wait_seconds (up to 15s) to wait for another AI's edit."
+        ),
+        "inputSchema": _schema(
+            {
+                "since_rev": {"type": "integer", "minimum": 0, "description": "Only return changes with rev > since_rev."},
+                "since_seconds": {"type": "number", "minimum": 0, "description": "Only return changes from the last N seconds."},
+                "path_glob": {"type": "string", "description": "Optional glob filter (e.g. '*.py' or '*.txt')."},
+                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 15, "description": "Long-poll wait up to 15s for a new change."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Max events to return (default 50)."},
+            }
+        ),
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+    },
+    "agent_board": {
+        "name": "agent_board",
+        "description": (
+            "Shared real-time Markdown collaboration board (.anywhere-board.md) so multiple AIs can exchange notes, "
+            "bug findings, and handoffs, or list active AIs. Supports wait_seconds (up to 15s) to wait for replies."
+        ),
+        "inputSchema": _schema(
+            {
+                "action": {
+                    "type": "string",
+                    "enum": ["read", "post", "list_agents"],
+                    "description": "Board action: 'post', 'read', or 'list_agents'.",
+                },
+                "message": {"type": "string", "description": "Message text (required for action='post')."},
+                "to": {"type": "string", "description": "Recipient agent name or 'all' (default 'all')."},
+                "files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional related file paths referenced by this message.",
+                },
+                "since_id": {"type": "integer", "minimum": 0, "description": "Only return messages with id > since_id."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Max messages to return (default 20)."},
+                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 15, "description": "Long-poll wait up to 15s when reading."},
+            },
+            required=["action"],
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    },
+    "write_file": {
+        "name": "write_file",
+        "description": "Create or overwrite a file in the workspace. Pass expected_sha256 to guard against concurrent AI overwrites.",
+        "inputSchema": _schema(
+            {
+                "path": {"type": "string", "description": "File path inside the workspace."},
+                "content": {"type": "string", "description": "Full text content to write."},
+                "expected_sha256": {"type": "string", "description": "Optional prior sha256 (full or 12-char prefix) for conflict safety."},
+                "create_dirs": {"type": "boolean", "description": "Create missing parent directories (default true)."},
+            },
+            required=["path", "content"],
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False},
+    },
+    "edit_file": {
+        "name": "edit_file",
+        "description": "Apply a targeted exact text replacement inside a workspace file and return a unified diff with new timestamp.",
+        "inputSchema": _schema(
+            {
+                "path": {"type": "string", "description": "Existing workspace file path."},
+                "old_text": {"type": "string", "description": "Exact existing text to replace."},
+                "new_text": {"type": "string", "description": "Replacement text."},
+                "replace_all": {"type": "boolean", "description": "Replace all occurrences (default false)."},
+                "expected_sha256": {"type": "string", "description": "Optional prior sha256 (full or 12-char prefix) for conflict safety."},
+            },
+            required=["path", "old_text", "new_text"],
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    },
+    "manage_file": {
+        "name": "manage_file",
+        "description": "Move/rename or delete a file or directory inside the workspace.",
+        "inputSchema": _schema(
+            {
+                "action": {"type": "string", "enum": ["move", "delete"], "description": "Operation to perform."},
+                "path": {"type": "string", "description": "Source path inside workspace."},
+                "destination": {"type": "string", "description": "Destination path (required for action='move')."},
+            },
+            required=["action", "path"],
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False},
+    },
+    "exec_command": {
+        "name": "exec_command",
+        "description": (
+            "Run code, tests, builds, PowerShell, or Linux/bash commands inside the VM/container workspace. "
+            "Pass optional 'shell' to select PowerShell, Linux bash/WSL, or cmd."
+        ),
+        "inputSchema": _schema(
+            {
+                "command": {"type": "string", "description": "Shell command to execute."},
+                "cwd": {"type": "string", "description": "Working directory inside workspace (default '.')."},
+                "shell": {
+                    "type": "string",
+                    "enum": list(VALID_SHELLS),
+                    "description": "Optional shell override ('auto', 'powershell', 'pwsh', 'bash', 'wsl', 'cmd', 'sh').",
+                },
+                "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 300, "description": "Timeout in seconds for foreground runs (default 60)."},
+                "background": {"type": "boolean", "description": "Start as a background interactive session (default false)."},
+                "env": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Extra environment variables."},
+            },
+            required=["command"],
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False},
+    },
+    "process_io": {
+        "name": "process_io",
+        "description": "Inspect output, send stdin, check status, or kill a background session started by exec_command.",
+        "inputSchema": _schema(
+            {
+                "session_id": {"type": "string", "description": "Session ID returned by exec_command(background=true)."},
+                "action": {"type": "string", "enum": ["read", "write", "status", "kill"], "description": "Action to perform (default 'read')."},
+                "input_text": {"type": "string", "description": "Text to send to stdin when action='write'."},
+                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 15, "description": "Wait up to N seconds for new output (default 2)."},
+            },
+            required=["session_id"],
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False},
+    },
+    "glob_files": {
+        "name": "glob_files",
+        "description": "Find files matching a glob pattern (e.g. '**/*.py' or 'src/**/*.ts'), sorted newest-modified first.",
+        "inputSchema": _schema(
+            {
+                "pattern": {"type": "string", "description": "Glob pattern to match (e.g. '**/*.py', '*.json')."},
+                "path": {"type": "string", "description": "Subdirectory to search under (default '.')."},
+                "max_results": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum files to return (default 100)."},
+            },
+            required=["pattern"],
+        ),
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+    },
+    "apply_patch": {
+        "name": "apply_patch",
+        "description": (
+            "Apply an OpenCode/Codex-style multi-file patch ('*** Begin Patch' ... '*** Add File:' / "
+            "'*** Update File:' / '*** Delete File:' / '*** Move to:' with @@ hunks) atomically across workspace files."
+        ),
+        "inputSchema": _schema(
+            {
+                "patch_text": {"type": "string", "description": "Full structured patch text."},
+            },
+            required=["patch_text"],
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False},
+    },
+    "todo_list": {
+        "name": "todo_list",
+        "description": "Read or update the persistent task checklist for multi-step AI coding plans.",
+        "inputSchema": _schema(
+            {
+                "action": {"type": "string", "enum": ["read", "write"], "description": "Action: 'read' or 'write'."},
+                "todos": {
+                    "type": "array",
+                    "description": "Full updated checklist when action='write'.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "content": {"type": "string"},
+                            "status": {"type": "string", "enum": list(VALID_TODO_STATUSES)},
+                            "priority": {"type": "string", "enum": list(VALID_TODO_PRIORITIES)},
+                            "owner": {"type": "string"},
+                        },
+                        "required": ["content"],
+                    },
+                },
+            },
+            required=["action"],
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    },
+    "web_fetch": {
+        "name": "web_fetch",
+        "description": "Fetch a public http/https documentation or reference URL and return readable text or raw body (blocks localhost/private IPs).",
+        "inputSchema": _schema(
+            {
+                "url": {"type": "string", "description": "Public http:// or https:// URL to fetch."},
+                "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 30, "description": "Request timeout in seconds (default 15)."},
+                "max_chars": {"type": "integer", "minimum": 512, "maximum": 100000, "description": "Maximum characters to return (default 24000)."},
+                "raw": {"type": "boolean", "description": "Return raw body without HTML-to-text extraction (default false)."},
+            },
+            required=["url"],
+        ),
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+    },
+    "operator_queue": {
+        "name": "operator_queue",
+        "description": (
+            "Read, pull, or acknowledge real-time operator steering instructions and queued follow-up tasks. "
+            "Supports wait_seconds (up to 15s) on action='next' to wait for new human tasks."
+        ),
+        "inputSchema": _schema(
+            {
+                "action": {
+                    "type": "string",
+                    "enum": ["peek", "next", "ack"],
+                    "description": "Action: 'peek' (list active items), 'next' (claim next queued task), or 'ack' (mark item done).",
+                },
+                "id": {"type": "integer", "minimum": 1, "description": "Item ID to acknowledge when action='ack'."},
+                "note": {"type": "string", "description": "Optional completion/ack note when action='ack'."},
+                "include_done": {"type": "boolean", "description": "Include done/cancelled items when action='peek' (default false)."},
+                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 15, "description": "Long-poll wait up to 15s for action='next'."},
+            },
+            required=["action"],
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    },
+    "screen_capture": {
+        "name": "screen_capture",
+        "description": (
+            "Capture a screenshot of the host desktop (or a region / focused window) and return the PNG image "
+            "with exact image-to-screen coordinate dimensions. Requires --computer-use."
+        ),
+        "inputSchema": _schema(
+            {
+                "region": {
+                    "type": "object",
+                    "properties": {
+                        "x": {"type": "integer"},
+                        "y": {"type": "integer"},
+                        "width": {"type": "integer", "minimum": 1},
+                        "height": {"type": "integer", "minimum": 1},
+                    },
+                    "required": ["x", "y", "width", "height"],
+                    "description": "Optional screen region {x, y, width, height} to crop.",
+                },
+                "window_title": {"type": "string", "description": "Optional window title substring to focus & capture."},
+                "max_width": {"type": "integer", "minimum": 256, "maximum": 3840, "description": "Max PNG width in pixels (default 1280)."},
+            }
+        ),
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+    },
+    "list_windows": {
+        "name": "list_windows",
+        "description": "List visible desktop windows with positions and sizes, or focus a window by title. Requires --computer-use.",
+        "inputSchema": _schema(
+            {
+                "focus": {"type": "string", "description": "Optional window title substring to bring to the foreground."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Max windows to return (default 40)."},
+            }
+        ),
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+    },
+    "desktop_action": {
+        "name": "desktop_action",
+        "description": (
+            "Perform GUI mouse/keyboard actions (click, double_click, right_click, move, drag, scroll, type_text, hotkey, wait) "
+            "on the host desktop. Coordinates default to the last screen_capture image pixels. Requires --computer-use in full mode."
+        ),
+        "inputSchema": _schema(
+            {
+                "action": {
+                    "type": "string",
+                    "enum": ["click", "double_click", "right_click", "move", "drag", "scroll", "type_text", "hotkey", "wait"],
+                    "description": "GUI action to perform.",
+                },
+                "x": {"type": "number", "description": "Target X coordinate."},
+                "y": {"type": "number", "description": "Target Y coordinate."},
+                "to_x": {"type": "number", "description": "Drag destination X coordinate."},
+                "to_y": {"type": "number", "description": "Drag destination Y coordinate."},
+                "button": {"type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (default 'left')."},
+                "text": {"type": "string", "description": "Text to type for action='type_text'."},
+                "keys": {"type": "string", "description": "Hotkey combo (e.g. 'ctrl+s', 'alt+tab', 'enter') for action='hotkey'."},
+                "delta": {"type": "integer", "description": "Scroll wheel clicks (positive=up, negative=down) for action='scroll'."},
+                "seconds": {"type": "number", "minimum": 0.05, "maximum": 15, "description": "Sleep duration for action='wait' (default 0.5)."},
+                "coord_space": {"type": "string", "enum": ["image", "screen"], "description": "Coordinate space: 'image' (default) or 'screen'."},
+                "screenshot_after": {"type": "boolean", "description": "Capture and attach a fresh screenshot after acting (default false)."},
+                "max_width": {"type": "integer", "minimum": 256, "maximum": 3840, "description": "Max screenshot width when screenshot_after=true (default 1280)."},
+            },
+            required=["action"],
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False},
+    },
+}
+
+
+class McpRuntime:
+    """Executes MCP JSON-RPC 2.0 requests and manages per-actor live update cursors."""
+
+    def __init__(
+        self,
+        *,
+        config: Config,
+        workspace: Workspace,
+        watcher: WorkspaceWatcher,
+        board: MarkdownBoard,
+        processes: ProcessManager,
+        queue: OperatorQueue | None = None,
+        desktop: DesktopController | None = None,
+        on_activity: Callable[[str, str, str, bool], None] | None = None,
+    ) -> None:
+        self._config = config
+        self._workspace = workspace
+        self._watcher = watcher
+        self._board = board
+        self._processes = processes
+        self._queue = queue or OperatorQueue(config.state_dir / "queue.json")
+        self._desktop = desktop or DesktopController()
+        self._on_activity = on_activity
+        self._cursor_lock = threading.Lock()
+        self._cursors: dict[str, tuple[int, int]] = {}
+        self._board_rel = workspace.rel_path(board.path)
+        self._todos = TodoStore(config.state_dir / "todos.json")
+
+    def _allowed_tools(self) -> frozenset[str]:
+        base = set(MODE_ALLOWED_TOOLS[self._config.mode])
+        if self._config.computer_use:
+            base.update(DESKTOP_RO_TOOLS)
+            if self._config.mode == "full":
+                base.update(DESKTOP_FULL_TOOLS)
+        return frozenset(base)
+
+    def tool_definitions(self) -> list[dict[str, Any]]:
+        allowed = self._allowed_tools()
+        order = RO_TOOLS + EDIT_TOOLS + FULL_TOOLS + DESKTOP_RO_TOOLS + DESKTOP_FULL_TOOLS
+        return [TOOL_SPECS[name] for name in order if name in allowed]
+
+    def _build_instructions(self) -> str:
+        desktop_note = (
+            "Desktop computer-use tools (`screen_capture`, `list_windows`, `desktop_action`) are ENABLED; "
+            "always capture a screenshot first and use returned image pixel coordinates. "
+            if self._config.computer_use
+            else ""
+        )
+        return (
+            f"Connected to Anywhere ({__version__}) at workspace '{self._workspace.primary_root.name}' "
+            f"(permission mode: {self._config.mode}). "
+            f"Host OS: {platform.system()} | Default shell: {self._processes.default_shell_name} "
+            f"| Available shells: {', '.join(self._processes.available_shells)} | Python: {sys.executable}. "
+            "Use read_file (supports text, images, audio, PDFs, Office docs, and archives), "
+            "write_file, edit_file, apply_patch, manage_file, glob_files, todo_list, web_fetch, and exec_command "
+            "(with optional `shell` like 'powershell', 'pwsh', 'bash', 'wsl', or 'cmd') "
+            "to explore, plan, write, edit, delete, and run code. "
+            f"{desktop_note}"
+            "Every read_file and list_dir response includes live file metadata (modified ISO timestamp, age, sha256, and last actor). "
+            f"Use `agent_board` (stored at `{self._board_rel}`) and `workspace_changes` to coordinate with other AIs working on the same workspace. "
+            "If a tool response contains [LIVE OPERATOR STEER], apply the human's steering instruction immediately before continuing. "
+            "If [OPERATOR QUEUE] shows pending follow-up tasks, call operator_queue(action='next') to claim the next task and operator_queue(action='ack', id=...) when finished. "
+            "Pass your consistent `agent` name (e.g. 'gemini-1') on calls so edits and live updates stay cleanly attributed."
+        )
+
+    def handle_jsonrpc(self, payload: Any, *, auth_actor: str) -> tuple[int, dict[str, Any] | None]:
+        if (
+            not isinstance(payload, dict)
+            or payload.get("jsonrpc") != "2.0"
+            or not isinstance(payload.get("method"), str)
+        ):
+            return 400, {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid request"},
+            }
+
+        if "id" not in payload:
+            return 202, None
+
+        req_id = payload["id"]
+        if isinstance(req_id, bool) or not isinstance(req_id, (str, int)):
+            return 400, {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid id"},
+            }
+
+        method = payload["method"]
+        params = payload.get("params") or {}
+        if not isinstance(params, dict):
+            return 200, {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params"},
+            }
+
+        if method == "initialize":
+            requested = params.get("protocolVersion")
+            proto = requested if requested in SUPPORTED_PROTOCOL_VERSIONS else "2025-11-25"
+            return 200, {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": proto,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "anywhere", "version": __version__},
+                    "instructions": self._build_instructions(),
+                },
+            }
+
+        if method == "ping":
+            return 200, {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+        if method == "tools/list":
+            return 200, {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"tools": self.tool_definitions()},
+            }
+
+        if method != "tools/call":
+            return 200, {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": f"Method not found: {method}"},
+            }
+
+        tool_name = params.get("name")
+        args = params.get("arguments")
+        if args is None:
+            args = {}
+        if not isinstance(tool_name, str) or not isinstance(args, dict):
+            return 200, {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid tool call parameters"},
+            }
+
+        if tool_name not in TOOL_SPECS:
+            return 200, {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": f"Unknown tool: {tool_name}"},
+            }
+
+        allowed = self._allowed_tools()
+        if tool_name not in allowed:
+            msg = (
+                f"Tool '{tool_name}' requires --computer-use (or `/desktop on`)."
+                if tool_name in DESKTOP_RO_TOOLS + DESKTOP_FULL_TOOLS and not self._config.computer_use
+                else f"Tool '{tool_name}' is disabled in '{self._config.mode}' mode."
+            )
+            return 200, {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32602,
+                    "message": msg,
+                },
+            }
+
+        raw_agent = args.get("agent")
+        actor = raw_agent.strip() if isinstance(raw_agent, str) and raw_agent.strip() else auth_actor
+        self._board.touch_agent(actor, tool_name)
+
+        is_error = False
+        extra_content: list[dict[str, Any]] = []
+        try:
+            dispatched = self._dispatch_tool(tool_name, args, actor)
+            if isinstance(dispatched, dict):
+                text = str(dispatched.get("text", ""))
+                raw_extra = dispatched.get("extra_content")
+                if isinstance(raw_extra, list):
+                    extra_content = list(raw_extra)
+            else:
+                text = dispatched
+        except Exception as exc:
+            is_error = True
+            text = f"Error ({type(exc).__name__}): {exc}"
+
+        footer = self._collect_live_updates(actor=actor, current_tool=tool_name)
+        if footer:
+            text = f"{text}\n\n{footer}"
+
+        steer_banner, queue_footer = self._collect_operator_signals(
+            actor=actor, current_tool=tool_name
+        )
+        if queue_footer:
+            text = f"{text}\n\n{queue_footer}"
+        if steer_banner:
+            text = f"{steer_banner}\n\n{text}"
+
+        if self._on_activity is not None:
+            summary = self._summarize_call(tool_name, args)
+            try:
+                self._on_activity(actor, tool_name, summary, is_error)
+            except Exception:
+                pass
+
+        content_blocks: list[dict[str, Any]] = [{"type": "text", "text": text}, *extra_content]
+        return 200, {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "isError": is_error,
+                "content": content_blocks,
+            },
+        }
+
+    def _summarize_call(self, tool_name: str, args: dict[str, Any]) -> str:
+        if "path" in args:
+            return str(args["path"])
+        if "command" in args:
+            cmd = str(args["command"]).strip().replace("\n", " ")
+            return cmd[:60] + ("..." if len(cmd) > 60 else "")
+        if "query" in args:
+            return repr(args["query"])
+        if "action" in args:
+            return str(args["action"])
+        return ""
+
+    def _collect_live_updates(self, *, actor: str, current_tool: str) -> str:
+        with self._cursor_lock:
+            prev_rev, prev_msg_id = self._cursors.get(actor, (0, 0))
+            latest_rev = self._watcher.rev
+            latest_msg_id = self._board.latest_id
+            self._cursors[actor] = (latest_rev, latest_msg_id)
+
+        if current_tool in {"workspace_changes", "agent_board"}:
+            return ""
+        if latest_rev <= prev_rev and latest_msg_id <= prev_msg_id:
+            return ""
+
+        lines: list[str] = []
+        if latest_rev > prev_rev:
+            _, events = self._watcher.get_changes(since_rev=prev_rev, limit=30)
+            filtered = [
+                ev
+                for ev in events
+                if ev.actor not in {actor, f"{actor}:exec"}
+                and not (ev.rel_path == self._board_rel and ev.summary.startswith("board #"))
+            ]
+            for ev in filtered[-8:]:
+                age = format_relative_age(ev.timestamp_epoch)
+                detail = f": {ev.summary}" if ev.summary else ""
+                lines.append(
+                    f"- {ev.event.upper()} `{ev.rel_path}` ({ev.timestamp_iso}, {age}, by {ev.actor}){detail}"
+                )
+
+        if latest_msg_id > prev_msg_id:
+            msgs = self._board.read(
+                since_id=prev_msg_id,
+                to=actor,
+                exclude_sender=actor,
+                limit=5,
+            )
+            for msg in msgs:
+                age = format_relative_age(msg.timestamp_epoch)
+                preview = msg.message.replace("\n", " ")
+                if len(preview) > 160:
+                    preview = preview[:157] + "..."
+                files_note = f" [files: {', '.join(msg.files)}]" if msg.files else ""
+                lines.append(
+                    f"- MSG #{msg.id} from `{msg.sender}` -> `{msg.to}` ({age}){files_note}: {preview}"
+                )
+
+        if not lines:
+            return ""
+        header = (
+            f"---\n[Live updates since your last action (rev {prev_rev} -> {latest_rev}, "
+            f"board #{prev_msg_id} -> #{latest_msg_id})]"
+        )
+        return "\n".join([header, *lines])
+
+    def _collect_operator_signals(self, *, actor: str, current_tool: str) -> tuple[str, str]:
+        steers = self._queue.deliver_steers(actor)
+        steer_banner = ""
+        if steers:
+            steer_lines = ["=== [LIVE OPERATOR STEER — APPLY IMMEDIATELY] ==="]
+            for st in steers:
+                age = format_relative_age(st.created_epoch)
+                steer_lines.append(
+                    f"- STEER #{st.id} from `{st.sender}` -> `{st.to}` ({age}): {st.message}"
+                )
+                steer_lines.append(
+                    f'  (Acknowledge with `operator_queue(action="ack", id={st.id})` once applied.)'
+                )
+            steer_lines.append("=================================================")
+            steer_banner = "\n".join(steer_lines)
+
+        queue_footer = ""
+        if current_tool != "operator_queue":
+            pending_q = self._queue.pending_queue_for(actor)
+            if pending_q:
+                q_lines = [
+                    f"---\n[OPERATOR QUEUE: {len(pending_q)} pending follow-up(s)]"
+                ]
+                for item in pending_q[:5]:
+                    age = format_relative_age(item.created_epoch)
+                    preview = item.message.replace("\n", " ")
+                    if len(preview) > 140:
+                        preview = preview[:137] + "..."
+                    q_lines.append(
+                        f"- QUEUE #{item.id} from `{item.sender}` -> `{item.to}` ({age}): {preview}"
+                    )
+                if len(pending_q) > 5:
+                    q_lines.append(f"  (... and {len(pending_q) - 5} more queued item(s))")
+                q_lines.append(
+                    'Call `operator_queue(action="next")` when ready to take the next queued input.'
+                )
+                queue_footer = "\n".join(q_lines)
+
+        return steer_banner, queue_footer
+
+    def _dispatch_tool(self, name: str, args: dict[str, Any], actor: str) -> str | dict[str, Any]:
+        if name == "read_file":
+            return read_file(
+                self._workspace,
+                self._watcher,
+                path=str(args["path"]),
+                start_line=int(args.get("start_line", 1)),
+                end_line=int(args["end_line"]) if args.get("end_line") is not None else None,
+                max_bytes=int(args.get("max_bytes", 65536)),
+            )
+
+        if name == "list_dir":
+            return list_dir(
+                self._workspace,
+                self._watcher,
+                path=str(args.get("path", ".")),
+                recursive=bool(args.get("recursive", False)),
+                max_entries=int(args.get("max_entries", 200)),
+            )["text"]
+
+        if name == "search_files":
+            return search_files(
+                self._workspace,
+                self._watcher,
+                query=str(args["query"]),
+                path=str(args.get("path", ".")),
+                glob=str(args["glob"]) if args.get("glob") is not None else None,
+                regex=bool(args.get("regex", False)),
+                case_sensitive=bool(args.get("case_sensitive", False)),
+                max_results=int(args.get("max_results", 100)),
+            )["text"]
+
+        if name == "write_file":
+            return write_file(
+                self._workspace,
+                self._watcher,
+                path=str(args["path"]),
+                content=str(args["content"]),
+                actor=actor,
+                expected_sha256=(
+                    str(args["expected_sha256"]) if args.get("expected_sha256") is not None else None
+                ),
+                create_dirs=bool(args.get("create_dirs", True)),
+            )["text"]
+
+        if name == "edit_file":
+            return edit_file(
+                self._workspace,
+                self._watcher,
+                path=str(args["path"]),
+                old_text=str(args["old_text"]),
+                new_text=str(args["new_text"]),
+                actor=actor,
+                replace_all=bool(args.get("replace_all", False)),
+                expected_sha256=(
+                    str(args["expected_sha256"]) if args.get("expected_sha256") is not None else None
+                ),
+            )["text"]
+
+        if name == "manage_file":
+            return manage_file(
+                self._workspace,
+                self._watcher,
+                action=str(args["action"]),
+                path=str(args["path"]),
+                actor=actor,
+                destination=str(args["destination"]) if args.get("destination") is not None else None,
+            )["text"]
+
+        if name == "exec_command":
+            return self._processes.exec_command(
+                command=str(args["command"]),
+                cwd=str(args.get("cwd", ".")),
+                timeout_seconds=float(args.get("timeout_seconds", 60.0)),
+                background=bool(args.get("background", False)),
+                env=args.get("env") if isinstance(args.get("env"), dict) else None,
+                actor=actor,
+                shell=str(args["shell"]) if args.get("shell") is not None else None,
+            )["text"]
+
+        if name == "process_io":
+            return self._processes.process_io(
+                session_id=str(args["session_id"]),
+                action=str(args.get("action", "read")),
+                input_text=str(args["input_text"]) if args.get("input_text") is not None else None,
+                wait_seconds=float(args.get("wait_seconds", 2.0)),
+            )["text"]
+
+        if name == "workspace_changes":
+            since_rev = int(args["since_rev"]) if args.get("since_rev") is not None else None
+            since_seconds = (
+                float(args["since_seconds"]) if args.get("since_seconds") is not None else None
+            )
+            path_glob = str(args["path_glob"]) if args.get("path_glob") is not None else None
+            wait_seconds = float(args.get("wait_seconds", 0.0))
+            limit = max(1, min(200, int(args.get("limit", 50))))
+            rev, events = self._watcher.get_changes(
+                since_rev=since_rev,
+                since_seconds=since_seconds,
+                path_glob=path_glob,
+                wait_seconds=wait_seconds,
+                limit=limit,
+            )
+            if not events:
+                return f"[workspace_changes | current_rev: {rev} | 0 matching changes]"
+            lines = [f"[workspace_changes | current_rev: {rev} | {len(events)} event(s)]"]
+            for ev in events:
+                age = format_relative_age(ev.timestamp_epoch)
+                short_sha = ev.sha256[:12] if ev.sha256 else "-"
+                detail = f" | {ev.summary}" if ev.summary else ""
+                lines.append(
+                    f"- rev {ev.rev} | {ev.event.upper()} `{ev.rel_path}` | "
+                    f"{ev.timestamp_iso} ({age}) | by: {ev.actor} | sha256: {short_sha}{detail}"
+                )
+            return "\n".join(lines)
+
+        if name == "agent_board":
+            action = str(args.get("action", "read"))
+            if action == "list_agents":
+                agents = self._board.list_agents()
+                if not agents:
+                    return "[agent_board | no active agents recorded yet]"
+                lines = [f"[agent_board | {len(agents)} known agent(s)]"]
+                for item in agents:
+                    lines.append(
+                        f"- `{item['agent']}` | last seen: {item['last_seen']} ({item['age']}) | last_action: {item['last_action']}"
+                    )
+                return "\n".join(lines)
+
+            if action == "post":
+                raw_files = args.get("files")
+                files_list = [str(f) for f in raw_files] if isinstance(raw_files, list) else None
+                msg = self._board.post(
+                    sender=actor,
+                    message=str(args.get("message", "")),
+                    to=str(args.get("to", "all")),
+                    files=files_list,
+                )
+                return (
+                    f"Posted message #{msg.id} to `{msg.to}` at {msg.timestamp_iso} "
+                    f"(saved in `{self._board_rel}`)."
+                )
+
+            if action == "read":
+                since_id = int(args.get("since_id", 0))
+                limit = max(1, min(100, int(args.get("limit", 20))))
+                wait_seconds = float(args.get("wait_seconds", 0.0))
+                to_filter = str(args["to"]) if args.get("to") is not None else None
+                msgs = self._board.read(
+                    since_id=since_id,
+                    limit=limit,
+                    to=to_filter,
+                    wait_seconds=wait_seconds,
+                )
+                if not msgs:
+                    return f"[agent_board ({self._board_rel}) | latest_id: {self._board.latest_id} | 0 matching messages]"
+                lines = [
+                    f"[agent_board ({self._board_rel}) | latest_id: {self._board.latest_id} | showing {len(msgs)} message(s)]"
+                ]
+                for msg in msgs:
+                    age = format_relative_age(msg.timestamp_epoch)
+                    files_note = f" | files: {', '.join(msg.files)}" if msg.files else ""
+                    lines.append(
+                        f"\n## #{msg.id} | {msg.timestamp_iso} ({age}) | `{msg.sender}` -> `{msg.to}`{files_note}\n{msg.message}"
+                    )
+                return "\n".join(lines)
+
+            raise ValueError(f"Unsupported agent_board action: {action!r}")
+
+        if name == "glob_files":
+            return glob_files(
+                self._workspace,
+                self._watcher,
+                pattern=str(args["pattern"]),
+                path=str(args.get("path", ".")),
+                max_results=int(args.get("max_results", 100)),
+            )["text"]
+
+        if name == "apply_patch":
+            return apply_patch(
+                self._workspace,
+                self._watcher,
+                patch_text=str(args["patch_text"]),
+                actor=actor,
+            )["text"]
+
+        if name == "todo_list":
+            action = str(args.get("action", "read"))
+            if action == "read":
+                return TodoStore.format_list(self._todos.read())
+            if action == "write":
+                raw_todos = args.get("todos")
+                if not isinstance(raw_todos, list):
+                    raise ValueError("'todos' list is required when action='write'.")
+                updated = self._todos.write(raw_todos, actor=actor)
+                return TodoStore.format_list(updated)
+            raise ValueError(f"Unsupported todo_list action: {action!r}. Expected 'read' or 'write'.")
+
+        if name == "web_fetch":
+            return web_fetch(
+                url=str(args["url"]),
+                timeout_seconds=float(args.get("timeout_seconds", 15.0)),
+                max_chars=int(args.get("max_chars", 24000)),
+                raw=bool(args.get("raw", False)),
+            )["text"]
+
+        if name == "screen_capture":
+            raw_region = args.get("region")
+            region = (
+                {
+                    "x": int(raw_region["x"]),
+                    "y": int(raw_region["y"]),
+                    "width": int(raw_region["width"]),
+                    "height": int(raw_region["height"]),
+                }
+                if isinstance(raw_region, dict)
+                else None
+            )
+            return self._desktop.screen_capture(
+                region=region,
+                window_title=str(args["window_title"]) if args.get("window_title") is not None else None,
+                max_width=int(args.get("max_width", 1280)),
+            )
+
+        if name == "list_windows":
+            return self._desktop.list_windows(
+                focus=str(args["focus"]) if args.get("focus") is not None else None,
+                limit=int(args.get("limit", 40)),
+            )["text"]
+
+        if name == "desktop_action":
+            return self._desktop.desktop_action(
+                action=str(args["action"]),
+                x=float(args["x"]) if args.get("x") is not None else None,
+                y=float(args["y"]) if args.get("y") is not None else None,
+                to_x=float(args["to_x"]) if args.get("to_x") is not None else None,
+                to_y=float(args["to_y"]) if args.get("to_y") is not None else None,
+                button=str(args.get("button", "left")),
+                text=str(args["text"]) if args.get("text") is not None else None,
+                keys=str(args["keys"]) if args.get("keys") is not None else None,
+                delta=int(args.get("delta", 0)),
+                seconds=float(args.get("seconds", 0.5)),
+                coord_space=str(args.get("coord_space", "image")),
+                screenshot_after=bool(args.get("screenshot_after", False)),
+                max_width=int(args.get("max_width", 1280)),
+            )
+
+        if name == "operator_queue":
+            action = str(args.get("action", "peek")).strip().lower()
+            if action == "peek":
+                include_done = bool(args.get("include_done", False))
+                items = self._queue.list_items(include_done=include_done, actor=actor)
+                if not items:
+                    return "[operator_queue | 0 items]"
+                lines = [f"[operator_queue | {len(items)} item(s)]"]
+                for item in items:
+                    age = format_relative_age(item.created_epoch)
+                    claim_note = f" | claimed_by={item.claimed_by}" if item.claimed_by else ""
+                    note_txt = f" | note={item.note}" if item.note else ""
+                    lines.append(
+                        f"- #{item.id} [{item.kind.upper()}] status={item.status} | "
+                        f"`{item.sender}` -> `{item.to}` ({age}){claim_note}{note_txt}: {item.message}"
+                    )
+                return "\n".join(lines)
+
+            if action == "next":
+                wait_seconds = float(args.get("wait_seconds", 0.0))
+                item = self._queue.claim_next(actor, wait_seconds=wait_seconds)
+                if item is None:
+                    return "[operator_queue | no pending queued items]"
+                age = format_relative_age(item.created_epoch)
+                return (
+                    f"[operator_queue | CLAIMED #{item.id} | from `{item.sender}` -> `{item.to}` | {age}]\n"
+                    f"{item.message}\n\n"
+                    f'(When finished, acknowledge with `operator_queue(action="ack", id={item.id}, note="...")`.)'
+                )
+
+            if action == "ack":
+                raw_id = args.get("id")
+                if raw_id is None or isinstance(raw_id, bool):
+                    raise ValueError("'id' is required when action='ack'.")
+                item_id = int(raw_id)
+                note = str(args.get("note") or "")
+                item = self._queue.ack(item_id, actor=actor, note=note)
+                return (
+                    f"Acknowledged #{item.id} ({item.kind}) as done"
+                    + (f" ({item.note})" if item.note else "")
+                    + "."
+                )
+
+            raise ValueError(
+                f"Unsupported operator_queue action: {action!r}. Expected 'peek', 'next', or 'ack'."
+            )
+
+        raise ValueError(f"Unhandled tool: {name}")

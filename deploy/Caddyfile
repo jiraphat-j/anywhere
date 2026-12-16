@@ -1,0 +1,12 @@
+# Replace vm.example.com with your VM's domain pointing to this host's public IP.
+vm.example.com {
+	# Block localhost-only admin endpoints from ever being reached via the proxy.
+	respond /_admin* 404
+
+	reverse_proxy 127.0.0.1:8787 {
+		flush_interval -1
+		transport http {
+			read_timeout 360s
+		}
+	}
+}

@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "anywhere"
+version = "0.1.0"
+description = "Zero-dependency Python MCP + Gemini OAuth bridge for running AI coding agents on any VM or container with real-time multi-AI file awareness."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = []
+
+[project.scripts]
+anywhere = "anywhere.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["anywhere*"]

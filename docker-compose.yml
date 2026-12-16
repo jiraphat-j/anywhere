@@ -1,0 +1,28 @@
+services:
+  anywhere:
+    build:
+      context: .
+      args:
+        UID: ${UID:-1000}
+        GID: ${GID:-1000}
+    container_name: anywhere
+    ports:
+      # Bound to loopback so Caddy/Nginx on the VM handles TLS; port 8787 is never exposed directly.
+      - "127.0.0.1:${ANYWHERE_PORT:-8787}:8787"
+    volumes:
+      - ${ANYWHERE_WORK_DIR:-./work}:/workspace
+      - anywhere-state:/var/lib/anywhere
+    environment:
+      ANYWHERE_MODE: ${ANYWHERE_MODE:-full}
+      ANYWHERE_STATE_DIR: /var/lib/anywhere
+      # Option C (VM reverse proxy: Caddy or Nginx):
+      ANYWHERE_TUNNEL: ${ANYWHERE_TUNNEL:-none}
+      ANYWHERE_URL: ${ANYWHERE_URL:-}
+      # Quick ephemeral test without a domain (override in .env or shell):
+      # ANYWHERE_TUNNEL: cloudflared
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+volumes:
+  anywhere-state:

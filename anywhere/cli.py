@@ -1,0 +1,918 @@
+"""Interactive CLI and headless runner for Anywhere."""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import os
+import shlex
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Sequence
+
+from . import __version__
+from .board import BoardMessage, MarkdownBoard
+from .config import (
+    VALID_MODES,
+    VALID_SHELLS,
+    VALID_TUNNELS,
+    Config,
+    PermissionMode,
+    ShellKind,
+    default_state_dir,
+)
+from .control import ControlError, admin_request, remove_runtime_info, write_runtime_info
+from .mcp import McpRuntime
+from .oauth import OAuthStore
+from .queue import OperatorQueue, QueueItem
+from .server import AnywhereServer
+from .tools.shell import ProcessManager
+from .tunnel import TunnelError, TunnelHandle, start_tunnel
+from .watcher import ChangeEvent, WorkspaceWatcher, format_relative_age
+from .workspace import Workspace
+
+_USE_COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+
+def _c(code: str, text: str) -> str:
+    return f"\033[{code}m{text}\033[0m" if _USE_COLOR else text
+
+
+def _configure_console() -> None:
+    """Ensure UTF-8 output and Windows VT100 ANSI support when running interactively."""
+    global _USE_COLOR
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+    if os.name == "nt" and _USE_COLOR:
+        try:
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+            mode = ctypes.c_uint32()
+            if handle and kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+                if not kernel32.SetConsoleMode(handle, mode.value | 0x0004):
+                    _USE_COLOR = False
+            else:
+                _USE_COLOR = False
+        except Exception:
+            _USE_COLOR = False
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="anywhere",
+        description="Zero-dependency MCP + Gemini OAuth bridge for running AI agents on any VM or container.",
+    )
+    parser.add_argument(
+        "paths",
+        nargs="*",
+        help="Workspace directory root(s) to expose (default: current directory).",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=VALID_MODES,
+        default=None,
+        help="Permission mode: ro | edit | full (default: full).",
+    )
+    parser.add_argument(
+        "--shell",
+        choices=VALID_SHELLS,
+        default=None,
+        help="Default exec_command shell: auto | powershell | pwsh | cmd | bash | wsl | sh (default: auto).",
+    )
+    parser.add_argument(
+        "--host",
+        default=None,
+        help="Bind host (default: 127.0.0.1; use 0.0.0.0 inside containers).",
+    )
+    parser.add_argument("--port", type=int, default=None, help="Listen port (default: 8787).")
+    parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=None,
+        help="Background file watcher poll interval in seconds (default: 1.0).",
+    )
+    parser.add_argument(
+        "--tunnel",
+        choices=VALID_TUNNELS,
+        default=None,
+        help="HTTPS tunnel adapter: none | cloudflared | tailscale (default: none).",
+    )
+    parser.add_argument(
+        "--auto-funnel",
+        action="store_true",
+        help="When using --tunnel tailscale, run `tailscale funnel --bg --https=443 ...` automatically.",
+    )
+    parser.add_argument("--url", default=None, help="Public HTTPS origin (e.g. https://vm.example.com) when behind reverse proxy/Tailscale.")
+    parser.add_argument("--bearer", default=None, help="Optional static Bearer token for non-OAuth MCP clients.")
+    parser.add_argument("--board-file", default=None, help="Shared Markdown board filename in workspace root (default: .anywhere-board.md).")
+    parser.add_argument("--state-dir", default=None, help="OAuth state directory outside workspace (default: ~/.anywhere/<hash>).")
+    parser.add_argument("--headless", action="store_true", help="Run non-interactively (ideal for Docker/systemd).")
+    parser.add_argument(
+        "--computer-use",
+        action="store_true",
+        help="Enable opt-in desktop vision & GUI control (screen_capture, list_windows, desktop_action). Requires a GUI session.",
+    )
+    parser.add_argument(
+        "--allow-insecure-local",
+        action="store_true",
+        help="Allow http://127.0.0.1 issuer for local testing without HTTPS.",
+    )
+    parser.add_argument("--version", action="store_true", help="Print version and exit.")
+    return parser
+
+
+def parse_config(argv: Sequence[str] | None = None) -> tuple[argparse.Namespace, Config]:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.version:
+        return args, Config.from_env()
+
+    base = Config.from_env()
+    roots = [Path(p).expanduser().resolve() for p in args.paths] if args.paths else base.roots
+    mode: PermissionMode = args.mode or base.mode
+    shell: ShellKind = args.shell or base.shell
+    tunnel = args.tunnel or base.tunnel
+    issuer = args.url.strip().rstrip("/") if args.url else base.issuer
+    headless = bool(args.headless or base.headless)
+    host = args.host or base.host
+    port = args.port if args.port is not None else base.port
+    bearer = args.bearer if args.bearer is not None else base.bearer_token
+    board_file = args.board_file or base.board_file
+    allow_insecure = bool(args.allow_insecure_local or base.allow_insecure_local)
+    auto_funnel = bool(args.auto_funnel or base.auto_funnel)
+    computer_use = bool(args.computer_use or base.computer_use)
+    poll_interval = args.poll_interval if args.poll_interval is not None else base.poll_interval
+    state_dir = (
+        Path(args.state_dir).expanduser().resolve()
+        if args.state_dir
+        else (default_state_dir(roots[0]) if args.paths else base.state_dir)
+    )
+
+    cfg = Config(
+        roots=roots,
+        mode=mode,
+        host=host,
+        port=port,
+        issuer=issuer,
+        tunnel=tunnel,
+        auto_funnel=auto_funnel,
+        bearer_token=bearer,
+        state_dir=state_dir,
+        board_file=board_file,
+        headless=headless,
+        poll_interval=poll_interval,
+        shell=shell,
+        computer_use=computer_use,
+        allow_insecure_local=allow_insecure,
+    )
+    return args, cfg
+
+
+def _print_banner(
+    cfg: Config,
+    workspace: Workspace,
+    local_port: int,
+    tunnel_handle: TunnelHandle | None,
+    oauth: OAuthStore | None,
+    initial_pin: dict[str, str] | None,
+    processes: ProcessManager | None = None,
+) -> None:
+    roots_display = ", ".join(f"{r.name} ({r.path})" for r in workspace.roots)
+    print(_c("1;36", f"Anywhere v{__version__}") + _c("90", " — AI-Agent MCP Bridge"))
+    print(f"  Workspace : {roots_display}")
+    print(f"  Mode      : {_c('1;33', cfg.mode)}")
+    if processes is not None:
+        print(f"  Shell     : {processes.default_shell_name} (available: {', '.join(processes.available_shells)})")
+    if cfg.computer_use:
+        print(f"  Desktop   : {_c('1;33', 'enabled (--computer-use)')}")
+    print(f"  Board     : {cfg.board_file}")
+    print(f"  Local HTTP: http://{cfg.host}:{local_port}")
+    if tunnel_handle is not None:
+        print(f"  MCP URL   : {_c('1;32', tunnel_handle.mcp_url)}")
+        if tunnel_handle.note:
+            print(f"  Ingress   : {tunnel_handle.note}")
+    else:
+        print(
+            _c(
+                "33",
+                "  HTTPS URL : none configured (pass --tunnel cloudflared or --url https://... for Gemini App)",
+            )
+        )
+    if oauth is not None:
+        clients = oauth.list_clients()
+        print(f"  Paired AIs: {len(clients)}")
+        if initial_pin is not None:
+            print(
+                f"  Pairing   : {_c('1;35', initial_pin['pin'])} "
+                f"(label={initial_pin['label']}, valid 5m; use /pair for another AI)"
+            )
+    elif cfg.bearer_token:
+        print("  Auth      : Static Bearer token enabled (--bearer)")
+    if not cfg.headless:
+        print(_c("90", "  Commands  : /steer <msg> | /queue <msg> | /pair | /mode ro|edit|full | /clients | /say <msg> | /quit"))
+    else:
+        print(_c("90", "  Control   : anywhere ctl status | steer <msg> | queue <msg> | pair [label] | mode ro|edit|full | say <msg>"))
+    print("", flush=True)
+
+
+def _split_target_message(raw_text: str) -> tuple[str, str]:
+    text = raw_text.strip()
+    if text.startswith("@"):
+        first, _, rest = text[1:].partition(" ")
+        if first and rest.strip():
+            return first.strip(), rest.strip()
+    return "all", text
+
+
+def _print_queue_items(items: list[QueueItem]) -> None:
+    if not items:
+        print("Operator queue is empty.")
+        return
+    for item in items:
+        claim = f" claimed={item.claimed_by}" if item.claimed_by else ""
+        note = f" | note: {item.note}" if item.note else ""
+        print(
+            f"  #{item.id} [{item.kind.upper()}] ({item.status}) {item.sender} -> {item.to} "
+            f"[{format_relative_age(item.created_epoch)}{claim}]{note}: {item.message}"
+        )
+
+
+def _handle_slash_command(
+    raw_line: str,
+    *,
+    cfg: Config,
+    oauth: OAuthStore | None,
+    watcher: WorkspaceWatcher,
+    board: MarkdownBoard,
+    queue: OperatorQueue,
+) -> bool:
+    """Handle one interactive slash command. Returns False when `/quit` is requested."""
+    line = raw_line.strip()
+    if not line:
+        return True
+
+    head = line.split(None, 1)
+    cmd = head[0].lower()
+    raw_rest = head[1].strip() if len(head) > 1 else ""
+
+    if cmd == "/say":
+        if not raw_rest:
+            print("Usage: /say [@agent] <message>")
+            return True
+        target, text = _split_target_message(raw_rest)
+        msg = board.post(sender="human", message=text, to=target)
+        print(_c("32", f"Posted #{msg.id} to {board.path.name} (-> {target})"))
+        return True
+
+    if cmd == "/steer":
+        if not raw_rest:
+            print("Usage: /steer [@agent] <instruction>")
+            return True
+        target, text = _split_target_message(raw_rest)
+        item = queue.add(kind="steer", message=text, to=target, sender="human")
+        print(_c("1;33", f"Steer #{item.id} armed for {item.to} — injects on next AI tool call."))
+        return True
+
+    if cmd == "/queue":
+        if not raw_rest or raw_rest.lower() == "list":
+            _print_queue_items(queue.list_items(include_done=False))
+            return True
+        if raw_rest.lower() in {"all", "list all"}:
+            _print_queue_items(queue.list_items(include_done=True))
+            return True
+        if raw_rest.lower() == "clear":
+            cleared = queue.clear_pending()
+            print(_c("33", f"Cancelled {cleared} pending queue/steer item(s)."))
+            return True
+        sub_parts = raw_rest.split(None, 1)
+        if sub_parts[0].lower() == "cancel":
+            if len(sub_parts) < 2 or not sub_parts[1].strip().isdigit():
+                print("Usage: /queue cancel <id>")
+                return True
+            try:
+                item = queue.cancel(int(sub_parts[1].strip()))
+                print(_c("33", f"Cancelled #{item.id} ({item.kind})."))
+            except KeyError as exc:
+                print(_c("31", str(exc)))
+            return True
+        target, text = _split_target_message(raw_rest)
+        item = queue.add(kind="queue", message=text, to=target, sender="human")
+        print(_c("32", f"Queued #{item.id} for {item.to} (AI claims via operator_queue)."))
+        return True
+
+    try:
+        parts = shlex.split(line)
+    except ValueError as exc:
+        print(_c("31", f"Parse error: {exc}"))
+        return True
+
+    cmd = parts[0].lower()
+    args = parts[1:]
+
+    if cmd in {"/quit", "/exit", "/q"}:
+        return False
+
+    if cmd == "/help":
+        print(
+            "Slash commands:\n"
+            "  /steer [@agent] <msg>  Inject urgent live steering into AI's next tool result\n"
+            "  /queue [@agent] <msg>  Queue a follow-up task for AI to pull when ready\n"
+            "  /queue [list|all|cancel <id>|clear]  Inspect or cancel queued inputs\n"
+            "  /pair [label]          Open a 5m pairing window for another Gemini chat\n"
+            "  /pair manual [label]   Generate Client ID, Secret, and Pairing Code\n"
+            "  /mode ro|edit|full     Switch permission mode live\n"
+            "  /desktop [on|off]      Toggle opt-in desktop vision & GUI control live\n"
+            "  /clients               List paired OAuth clients and active agents\n"
+            "  /revoke <id|all>       Revoke a paired client or all clients\n"
+            "  /changes [n]           Show last N workspace file changes\n"
+            "  /board [n]             Show last N messages from the Markdown board\n"
+            "  /say [@agent] <msg>    Post a human operator message to the board\n"
+            "  /status                Print current runtime summary\n"
+            "  /quit                  Stop Anywhere cleanly"
+        )
+        return True
+
+    if cmd == "/mode":
+        if not args or args[0] not in VALID_MODES:
+            print(f"Current mode: {cfg.mode}. Usage: /mode ro|edit|full")
+            return True
+        cfg.mode = args[0]  # type: ignore[assignment]
+        print(_c("32", f"Permission mode switched to: {cfg.mode}"))
+        return True
+
+    if cmd == "/desktop":
+        if not args:
+            state = "on" if cfg.computer_use else "off"
+            print(f"Desktop computer use is currently {state}. Usage: /desktop on|off")
+            return True
+        choice = args[0].lower()
+        if choice not in {"on", "off"}:
+            print("Usage: /desktop on|off")
+            return True
+        cfg.computer_use = choice == "on"
+        badge = _c("32", "ENABLED") if cfg.computer_use else _c("33", "DISABLED")
+        print(f"Desktop computer use: {badge}")
+        return True
+
+    if cmd == "/pair":
+        if oauth is None:
+            print(_c("33", "OAuth is inactive (no HTTPS issuer). Start with --tunnel cloudflared or --url https://..."))
+            return True
+        manual = False
+        label: str | None = None
+        if args and args[0].lower() == "manual":
+            manual = True
+            label = args[1] if len(args) > 1 else None
+        elif args:
+            label = args[0]
+        res = oauth.arm(label=label, manual=manual)
+        print(_c("1;35", f"Pairing code ({res['label']}, valid 5m): {res['pin']}"))
+        if manual:
+            print(f"  Client ID    : {res['client_id']}")
+            print(f"  Client Secret: {res['client_secret']}")
+        return True
+
+    if cmd == "/clients":
+        if oauth is not None:
+            clients = oauth.list_clients()
+            print(f"Paired OAuth clients ({len(clients)}):")
+            for c in clients:
+                print(
+                    f"  - {c['label']} (id={c['client_id'][:10]}... access={'active' if c['access_active'] else 'expired'})"
+                )
+        agents = board.list_agents()
+        print(f"Known MCP agents ({len(agents)}):")
+        for a in agents:
+            print(f"  - {a['agent']} ({a['age']}, last={a['last_action']})")
+        return True
+
+    if cmd == "/revoke":
+        if oauth is None:
+            print("OAuth is inactive.")
+            return True
+        target = args[0] if args else "all"
+        removed = oauth.revoke(target)
+        print(f"Revoked {removed} client(s) matching {target!r}.")
+        return True
+
+    if cmd == "/changes":
+        limit = int(args[0]) if args and args[0].isdigit() else 15
+        rev, events = watcher.get_changes(limit=limit)
+        print(f"Workspace rev={rev} ({len(events)} recent change(s)):")
+        for ev in events:
+            print(
+                f"  rev {ev.rev}: {ev.event.upper()} {ev.rel_path} "
+                f"({ev.timestamp_iso}, {format_relative_age(ev.timestamp_epoch)}, by {ev.actor}) {ev.summary}"
+            )
+        return True
+
+    if cmd == "/board":
+        limit = int(args[0]) if args and args[0].isdigit() else 10
+        msgs = board.read(limit=limit)
+        if not msgs:
+            print("Board is empty.")
+            return True
+        for m in msgs:
+            print(f"  #{m.id} [{m.timestamp_iso}] {m.sender} -> {m.to}: {m.message}")
+        return True
+
+    if cmd == "/status":
+        q_counts = queue.counts()
+        print(
+            f"Mode={cfg.mode} | desktop={'on' if cfg.computer_use else 'off'} | rev={watcher.rev} | "
+            f"board_msgs={board.latest_id} | "
+            f"steers={q_counts['pending_steers']} | queue={q_counts['pending_queue']} | "
+            f"oauth_clients={len(oauth.list_clients()) if oauth else 0}"
+        )
+        return True
+
+    print(f"Unknown command: {cmd}. Type /help for commands.")
+    return True
+
+
+def _build_ctl_parser() -> argparse.ArgumentParser:
+    ctl_parser = argparse.ArgumentParser(
+        prog="anywhere ctl",
+        description="Control a running Anywhere server (ideal for --headless, systemd, or Docker).",
+    )
+    ctl_parser.add_argument("--state-dir", default=None, help="State directory containing runtime.json.")
+    ctl_parser.add_argument("--root", default=None, help="Workspace root used to locate default state dir.")
+    ctl_parser.add_argument("--json", action="store_true", help="Output raw JSON.")
+
+    common_sub = argparse.ArgumentParser(add_help=False)
+    common_sub.add_argument("--state-dir", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    common_sub.add_argument("--root", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    common_sub.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+
+    sub = ctl_parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("status", parents=[common_sub], help="Show running server status.")
+
+    p_pair = sub.add_parser("pair", parents=[common_sub], help="Open a 5m pairing window for a Gemini client.")
+    p_pair.add_argument("label", nargs="?", default=None, help="Optional client label (e.g. gemini-2).")
+    p_pair.add_argument("--manual", action="store_true", help="Generate manual Client ID, Secret, and Pairing Code.")
+
+    p_mode = sub.add_parser("mode", parents=[common_sub], help="Switch permission mode live.")
+    p_mode.add_argument("mode", choices=VALID_MODES, help="New permission mode: ro | edit | full.")
+
+    p_desktop = sub.add_parser("desktop", parents=[common_sub], help="Enable, disable, or inspect opt-in computer use.")
+    p_desktop.add_argument("state", nargs="?", choices=["on", "off"], default=None, help="Set 'on' or 'off' (omit to inspect).")
+
+    sub.add_parser("clients", parents=[common_sub], help="List paired OAuth clients and known MCP agents.")
+
+    p_revoke = sub.add_parser("revoke", parents=[common_sub], help="Revoke one or all paired OAuth clients.")
+    p_revoke.add_argument("target", nargs="?", default="all", help="Client ID, prefix, label, or 'all' (default: all).")
+
+    p_changes = sub.add_parser("changes", parents=[common_sub], help="Show recent workspace file changes.")
+    p_changes.add_argument("limit", nargs="?", type=int, default=15, help="Max events to show (default: 15).")
+
+    p_board = sub.add_parser("board", parents=[common_sub], help="Show recent Markdown board messages.")
+    p_board.add_argument("limit", nargs="?", type=int, default=10, help="Max messages to show (default: 10).")
+
+    p_say = sub.add_parser("say", parents=[common_sub], help="Post a human message onto the Markdown board.")
+    p_say.add_argument("--to", default="all", help="Recipient agent name or 'all' (default: all).")
+    p_say.add_argument("message", nargs="+", help="Message text to post.")
+
+    p_steer = sub.add_parser(
+        "steer",
+        parents=[common_sub],
+        help="Send an urgent live steering instruction injected on the AI's next tool call.",
+    )
+    p_steer.add_argument("--to", default="all", help="Target agent name or 'all' (default: all).")
+    p_steer.add_argument("message", nargs="+", help="Steering instruction text.")
+
+    p_queue = sub.add_parser(
+        "queue",
+        parents=[common_sub],
+        help="Add, list, or cancel queued follow-up tasks for the AI.",
+    )
+    p_queue.add_argument("--to", default="all", help="Target agent name or 'all' (default: all).")
+    p_queue.add_argument("--list", action="store_true", help="List active steer/queue items.")
+    p_queue.add_argument("--all", action="store_true", dest="include_done", help="Include done/cancelled items when listing.")
+    p_queue.add_argument("--cancel", type=int, default=None, help="Cancel item by ID.")
+    p_queue.add_argument("--clear", action="store_true", help="Cancel all pending items.")
+    p_queue.add_argument("message", nargs="*", help="Task text to queue (omit to list).")
+
+    return ctl_parser
+
+
+def _resolve_ctl_state_dir(args: argparse.Namespace) -> Path:
+    explicit_state = getattr(args, "state_dir", None)
+    if explicit_state:
+        return Path(explicit_state).expanduser().resolve()
+    explicit_root = getattr(args, "root", None)
+    if explicit_root:
+        return default_state_dir(Path(explicit_root).expanduser().resolve())
+    return Config.from_env().state_dir
+
+
+def _main_ctl(argv: Sequence[str]) -> int:
+    parser = _build_ctl_parser()
+    args = parser.parse_args(argv)
+    state_dir = _resolve_ctl_state_dir(args)
+    as_json = bool(getattr(args, "json", False))
+
+    try:
+        cmd = args.command
+        if cmd == "status":
+            data = admin_request(state_dir, "GET", "/_admin/status")
+            if as_json:
+                print(json.dumps(data, indent=2))
+            else:
+                print(
+                    f"Anywhere v{data['version']} | mode={data['mode']} | rev={data['rev']} | "
+                    f"board_msgs={data['board_msgs']} | oauth_clients={data['oauth_clients']} | "
+                    f"known_agents={data['known_agents']}"
+                )
+                q_counts = data.get("queue_counts") or {}
+                if any(q_counts.values()):
+                    print(
+                        f"  Queue     : pending_steers={q_counts.get('pending_steers', 0)}, "
+                        f"pending_queue={q_counts.get('pending_queue', 0)}, "
+                        f"in_progress={q_counts.get('in_progress', 0)}"
+                    )
+                print(f"  Workspace : {data['workspace']}")
+                if data.get("shell"):
+                    avail = ", ".join(data.get("available_shells", []))
+                    print(f"  Shell     : {data['shell']}" + (f" (available: {avail})" if avail else ""))
+                print(f"  Desktop   : {'enabled' if data.get('computer_use') else 'disabled'}")
+                print(f"  Listen    : http://{data['host']}:{data['port']}")
+                if data.get("mcp_url"):
+                    print(f"  MCP URL   : {data['mcp_url']}")
+            return 0
+
+        if cmd == "pair":
+            data = admin_request(
+                state_dir,
+                "POST",
+                "/_admin/pair",
+                {"label": args.label, "manual": bool(args.manual)},
+            )
+            if as_json:
+                print(json.dumps(data, indent=2))
+            else:
+                print(f"Pairing code ({data['label']}, valid {data['expires_in']}s): {data['pin']}")
+                if data.get("mcp_url"):
+                    print(f"  MCP URL      : {data['mcp_url']}")
+                if args.manual:
+                    print(f"  Client ID    : {data['client_id']}")
+                    print(f"  Client Secret: {data['client_secret']}")
+            return 0
+
+        if cmd == "mode":
+            data = admin_request(state_dir, "POST", "/_admin/mode", {"mode": args.mode})
+            if as_json:
+                print(json.dumps(data, indent=2))
+            else:
+                print(f"Permission mode switched to: {data['mode']}")
+            return 0
+
+        if cmd == "desktop":
+            if args.state is None:
+                data = admin_request(state_dir, "GET", "/_admin/status")
+                enabled = bool(data.get("computer_use"))
+                if as_json:
+                    print(json.dumps({"computer_use": enabled}, indent=2))
+                else:
+                    print(f"Desktop computer use: {'enabled' if enabled else 'disabled'}")
+                return 0
+            data = admin_request(
+                state_dir,
+                "POST",
+                "/_admin/desktop",
+                {"enabled": args.state == "on"},
+            )
+            if as_json:
+                print(json.dumps(data, indent=2))
+            else:
+                print(f"Desktop computer use: {'enabled' if data['computer_use'] else 'disabled'}")
+            return 0
+
+        if cmd == "clients":
+            data = admin_request(state_dir, "GET", "/_admin/clients")
+            if as_json:
+                print(json.dumps(data, indent=2))
+            else:
+                oauth_clients = data.get("oauth_clients", [])
+                print(f"Paired OAuth clients ({len(oauth_clients)}):")
+                for c in oauth_clients:
+                    print(
+                        f"  - {c['label']} (id={c['client_id'][:10]}... "
+                        f"access={'active' if c['access_active'] else 'expired'})"
+                    )
+                agents = data.get("known_agents", [])
+                print(f"Known MCP agents ({len(agents)}):")
+                for a in agents:
+                    print(f"  - {a['agent']} ({a['age']}, last={a['last_action']})")
+            return 0
+
+        if cmd == "revoke":
+            data = admin_request(state_dir, "POST", "/_admin/revoke", {"target": args.target})
+            if as_json:
+                print(json.dumps(data, indent=2))
+            else:
+                print(f"Revoked {data['removed']} client(s) matching {data['target']!r}.")
+            return 0
+
+        if cmd == "changes":
+            limit = max(1, min(200, int(args.limit)))
+            data = admin_request(state_dir, "GET", f"/_admin/changes?limit={limit}")
+            if as_json:
+                print(json.dumps(data, indent=2))
+            else:
+                events = data.get("events", [])
+                print(f"Workspace rev={data['rev']} ({len(events)} recent change(s)):")
+                for ev in events:
+                    print(
+                        f"  rev {ev['rev']}: {str(ev['event']).upper()} {ev['path']} "
+                        f"({ev['timestamp']}, {ev['age']}, by {ev['actor']}) {ev['summary']}"
+                    )
+            return 0
+
+        if cmd == "board":
+            limit = max(1, min(100, int(args.limit)))
+            data = admin_request(state_dir, "GET", f"/_admin/board?limit={limit}")
+            if as_json:
+                print(json.dumps(data, indent=2))
+            else:
+                msgs = data.get("messages", [])
+                if not msgs:
+                    print("Board is empty.")
+                else:
+                    for m in msgs:
+                        print(f"  #{m['id']} [{m['timestamp']}] {m['from']} -> {m['to']}: {m['message']}")
+            return 0
+
+        if cmd == "say":
+            text = " ".join(args.message).strip()
+            data = admin_request(
+                state_dir,
+                "POST",
+                "/_admin/say",
+                {"message": text, "to": args.to, "sender": "human"},
+            )
+            if as_json:
+                print(json.dumps(data, indent=2))
+            else:
+                msg = data["message"]
+                print(f"Posted #{msg['id']} to {data['board_file']}")
+            return 0
+
+        if cmd == "steer":
+            text = " ".join(args.message).strip()
+            data = admin_request(
+                state_dir,
+                "POST",
+                "/_admin/steer",
+                {"message": text, "to": args.to, "sender": "human"},
+            )
+            if as_json:
+                print(json.dumps(data, indent=2))
+            else:
+                item = data["item"]
+                print(f"Steer #{item['id']} armed for {item['to']} — injects on next AI tool call.")
+            return 0
+
+        if cmd == "queue":
+            if args.cancel is not None:
+                data = admin_request(state_dir, "POST", "/_admin/queue/cancel", {"id": args.cancel})
+                if as_json:
+                    print(json.dumps(data, indent=2))
+                else:
+                    item = data["item"]
+                    print(f"Cancelled #{item['id']} ({item['kind']}).")
+                return 0
+            if args.clear:
+                data = admin_request(state_dir, "POST", "/_admin/queue/cancel", {"clear_all": True})
+                if as_json:
+                    print(json.dumps(data, indent=2))
+                else:
+                    print(f"Cancelled {data['cleared']} pending item(s).")
+                return 0
+            if args.message and not args.list:
+                text = " ".join(args.message).strip()
+                data = admin_request(
+                    state_dir,
+                    "POST",
+                    "/_admin/queue",
+                    {"message": text, "to": args.to, "sender": "human"},
+                )
+                if as_json:
+                    print(json.dumps(data, indent=2))
+                else:
+                    item = data["item"]
+                    print(f"Queued #{item['id']} for {item['to']}.")
+                return 0
+
+            inc = "1" if args.include_done else "0"
+            data = admin_request(state_dir, "GET", f"/_admin/queue?include_done={inc}")
+            if as_json:
+                print(json.dumps(data, indent=2))
+            else:
+                items = data.get("items", [])
+                if not items:
+                    print("Operator queue is empty.")
+                else:
+                    for it in items:
+                        claim = f" claimed={it['claimed_by']}" if it.get("claimed_by") else ""
+                        note = f" | note: {it['note']}" if it.get("note") else ""
+                        print(
+                            f"  #{it['id']} [{str(it['kind']).upper()}] ({it['status']}) "
+                            f"{it['sender']} -> {it['to']} [{it['age']}{claim}]{note}: {it['message']}"
+                        )
+            return 0
+
+    except ControlError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    _configure_console()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "ctl":
+        return _main_ctl(raw_argv[1:])
+
+    args, cfg = parse_config(raw_argv)
+    if args.version:
+        print(f"anywhere {__version__}")
+        return 0
+
+    print_lock = threading.Lock()
+
+    def safe_print(line: str) -> None:
+        with print_lock:
+            print(line, flush=True)
+
+    def on_file_event(ev: ChangeEvent) -> None:
+        if not cfg.headless:
+            safe_print(
+                _c("90", f"[fs rev={ev.rev}] ")
+                + _c("36", f"{ev.event.upper()} {ev.rel_path}")
+                + _c("90", f" (by {ev.actor}) {ev.summary}")
+            )
+
+    def on_board_message(msg: BoardMessage) -> None:
+        if not cfg.headless:
+            preview = msg.message.replace("\n", " ")
+            if len(preview) > 100:
+                preview = preview[:97] + "..."
+            safe_print(
+                _c("90", f"[board #{msg.id}] ")
+                + _c("35", f"{msg.sender} -> {msg.to}: ")
+                + preview
+            )
+
+    def on_mcp_activity(actor: str, tool: str, summary: str, is_error: bool) -> None:
+        if not cfg.headless:
+            badge = _c("31", "ERR") if is_error else _c("32", "OK")
+            detail = f" ({summary})" if summary else ""
+            safe_print(_c("90", f"[mcp] ") + _c("1;34", actor) + f" -> {tool}{detail} [{badge}]")
+
+    def on_queue_event(event_type: str, item: QueueItem, detail: str) -> None:
+        if cfg.headless or event_type == "added":
+            return
+        preview = item.message.replace("\n", " ")
+        if len(preview) > 80:
+            preview = preview[:77] + "..."
+        if event_type == "delivered":
+            safe_print(_c("1;33", f"[steer #{item.id}] DELIVERED to {detail}: ") + preview)
+        elif event_type == "claimed":
+            safe_print(_c("36", f"[queue #{item.id}] CLAIMED by {detail}: ") + preview)
+        elif event_type == "acked":
+            note_part = f" ({item.note})" if item.note else ""
+            safe_print(_c("32", f"[{item.kind} #{item.id}] DONE by {detail}{note_part}"))
+        elif event_type == "cancelled":
+            safe_print(_c("90", f"[{item.kind} #{item.id}] CANCELLED"))
+
+    try:
+        workspace = Workspace(cfg.roots)
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    watcher = WorkspaceWatcher(
+        workspace,
+        poll_interval=cfg.poll_interval,
+        on_event=on_file_event,
+    )
+    board_path = workspace.primary_root / cfg.board_file
+    board = MarkdownBoard(board_path, watcher=watcher, on_message=on_board_message)
+    queue = OperatorQueue(cfg.state_dir / "queue.json", on_event=on_queue_event)
+    processes = ProcessManager(
+        workspace,
+        watcher,
+        default_shell=cfg.shell,
+        headless=cfg.headless,
+    )
+    runtime = McpRuntime(
+        config=cfg,
+        workspace=workspace,
+        watcher=watcher,
+        board=board,
+        processes=processes,
+        queue=queue,
+        on_activity=on_mcp_activity,
+    )
+    server = AnywhereServer(config=cfg, runtime=runtime, oauth=None)
+
+    local_port = server.start()
+    tunnel_handle: TunnelHandle | None = None
+    oauth: OAuthStore | None = None
+    initial_pin: dict[str, str] | None = None
+
+    try:
+        tunnel_handle = start_tunnel(
+            cfg.tunnel,
+            local_port=local_port,
+            explicit_url=cfg.issuer,
+            allow_insecure_local=cfg.allow_insecure_local,
+            auto_funnel=cfg.auto_funnel,
+        )
+        if tunnel_handle is not None:
+            oauth = OAuthStore(cfg.state_dir / "oauth.json", tunnel_handle.issuer)
+            server.set_oauth(oauth)
+            if not oauth.has_paired_clients():
+                initial_pin = oauth.arm(label="gemini-1")
+        elif not cfg.bearer_token:
+            raise TunnelError(
+                "No HTTPS endpoint or --bearer token configured. "
+                "Use `--tunnel cloudflared`, `--tunnel tailscale`, `--url https://...`, "
+                "or `--bearer <token> --allow-insecure-local`."
+            )
+    except TunnelError as exc:
+        server.stop()
+        print(f"Startup error: {exc}", file=sys.stderr)
+        return 2
+
+    watcher.start()
+    write_runtime_info(
+        cfg.state_dir,
+        host=cfg.host,
+        port=local_port,
+        admin_token=server.admin_token,
+        issuer=tunnel_handle.issuer if tunnel_handle is not None else None,
+        workspace=workspace.primary_root,
+    )
+    _print_banner(cfg, workspace, local_port, tunnel_handle, oauth, initial_pin, processes=processes)
+
+    stop_event = threading.Event()
+
+    def _request_stop(*_: object) -> None:
+        stop_event.set()
+
+    is_headless = cfg.headless or not sys.stdin.isatty()
+    sig_names = ("SIGINT", "SIGTERM", "SIGBREAK") if is_headless else ("SIGTERM", "SIGBREAK")
+    for sig_name in sig_names:
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _request_stop)
+            except (ValueError, OSError):
+                pass
+
+    try:
+        if is_headless:
+            while not stop_event.is_set():
+                stop_event.wait(timeout=0.5)
+        else:
+            while not stop_event.is_set():
+                try:
+                    raw = input()
+                except EOFError:
+                    break
+                except KeyboardInterrupt:
+                    break
+                if raw.strip():
+                    keep_going = _handle_slash_command(
+                        raw,
+                        cfg=cfg,
+                        oauth=oauth,
+                        watcher=watcher,
+                        board=board,
+                        queue=queue,
+                    )
+                    if not keep_going:
+                        break
+    finally:
+        remove_runtime_info(cfg.state_dir, expected_pid=os.getpid())
+        watcher.stop()
+        processes.kill_all()
+        if tunnel_handle is not None:
+            tunnel_handle.stop()
+        server.stop()
+        if not cfg.headless:
+            print(_c("90", "Anywhere stopped."), flush=True)
+
+    return 0
