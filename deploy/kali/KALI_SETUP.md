@@ -91,7 +91,22 @@ You can toggle GUI access off or back on anytime with `/desktop off` (or `anywhe
 
 ---
 
-## 4. Docker Testing on Kali VM
+## 4. Letting the AI Install Packages & Run `sudo` Safely (`--allow-sudo`)
+
+Need the AI to install missing Kali tools (`apt-get install -y ...`) or run root CLI commands automatically using your VM password?
+
+```sh
+PYTHONPATH=~/anywhere python3 -m anywhere ~/workspace --tunnel tailscale --allow-sudo
+```
+
+- Anywhere prompts **you locally** at startup (via hidden `getpass`) and verifies the password with `sudo -S -k -p "" -v`.
+- Your VM password is stored **only in local Python process memory** — never written to disk, never passed in child environment variables, never sent to Gemini, and automatically redacted if echoed in output.
+- The AI uses `exec_command(..., sudo=true)` (every root call is logged as `SUDO: ...` in your terminal) and `DEBIAN_FRONTEND=noninteractive` is set automatically so `apt-get` never hangs.
+- Toggle anytime while running with `/sudo on` or `/sudo off` (which immediately wipes the password from memory and clears `sudo -k`).
+
+---
+
+## 5. Docker Testing on Kali VM
 
 ```sh
 ANYWHERE_WORK_DIR=/home/kali/workspace \

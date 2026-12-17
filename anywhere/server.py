@@ -356,6 +356,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
                     "shell": ctrl.runtime._processes.default_shell_name,
                     "available_shells": ctrl.runtime._processes.available_shells,
                     "computer_use": ctrl.config.computer_use,
+                    "allow_sudo": bool(ctrl.config.allow_sudo),
                     "queue_counts": ctrl.runtime._queue.counts(),
                 },
             )

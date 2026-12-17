@@ -59,6 +59,7 @@ class Config:
     poll_interval: float = 1.0
     shell: ShellKind = "auto"
     computer_use: bool = False
+    allow_sudo: bool = False
     allow_insecure_local: bool = False
 
     def __post_init__(self) -> None:
@@ -110,6 +111,7 @@ class Config:
         poll_interval = float(poll_raw)
         shell_raw = (source.get("ANYWHERE_SHELL") or "auto").strip().lower()
         computer_use = _parse_bool(source.get("ANYWHERE_COMPUTER_USE"), False)
+        allow_sudo = _parse_bool(source.get("ANYWHERE_ALLOW_SUDO"), False)
         state_dir = default_state_dir(roots[0], env=source)
         return cls(
             roots=roots,
@@ -126,5 +128,6 @@ class Config:
             poll_interval=poll_interval,
             shell=shell_raw,  # type: ignore[arg-type]
             computer_use=computer_use,
+            allow_sudo=allow_sudo,
             allow_insecure_local=allow_insecure,
         )

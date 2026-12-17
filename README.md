@@ -167,6 +167,7 @@ docker run --rm -it -p 127.0.0.1:8787:8787 -v "$(pwd)/work:/workspace" anywhere 
 | **All** | `No module named anywhere` | Run `pip install -e .` from repo, or set `PYTHONPATH=/path/to/anywhere` (or use the `alias anywhere=...` above). |
 | **Linux (any distro)** | `externally-managed-environment` (PEP 668) on `pip` | Use `alias anywhere='PYTHONPATH=~/anywhere python3 -m anywhere'` — zero system Python edits needed. |
 | **Linux (Tailscale)** | `Access denied` when running `tailscale funnel` | Run once: `sudo tailscale set --operator=$USER` (or run `sudo tailscale funnel ...` manually and pass `--no-auto-funnel`). |
+| **Linux (`sudo`)** | `sudo apt install` prompts for password and fails | Start with `--allow-sudo` (or run `/sudo on` live) and enter the VM password locally — Anywhere feeds `sudo -S -k` in memory only and never exposes the password to the AI. |
 | **Linux (Wayland)** | `--computer-use` clicks fail (`xdotool` requires X11) | Log into an X11 session, or use headless `Xvfb :99 -screen 0 1280x720x24` + `DISPLAY=:99`. |
 | **Linux (Docker)** | `bash: UID: readonly variable` or root-owned `./work` | Run `mkdir -p work` before `docker compose up` and use `ANYWHERE_UID=$(id -u) ANYWHERE_GID=$(id -g)` (never `export UID=`). |
 | **macOS** | `tailscale: command not found` / Screen Recording denied | Anywhere auto-detects `/Applications/Tailscale.app/Contents/MacOS/Tailscale`; allow your terminal under **Privacy & Security → Screen Recording & Accessibility** for `--computer-use`. |
@@ -245,6 +246,7 @@ Prefer **Kali Linux** for Linux VMs? See [deploy/kali/KALI_SETUP.md](deploy/kali
 - `/pair manual [label]` — Print manual Client ID, Client Secret, and Pairing code
 - `/mode ro|edit|full` — Switch permission mode live without restarting
 - `/desktop [on|off]` — Enable or disable opt-in computer use (`screen_capture`, `list_windows`, `desktop_action`) live
+- `/sudo [on|off]` — Enable or disable opt-in elevated `sudo` execution live on Linux/macOS (prompts locally via `getpass`; password stays in memory only, never sent to AI, and is wiped on `/sudo off` or `/quit`)
 - `/clients` — List paired OAuth clients and active agents
 - `/revoke <id|all>` — Revoke one or all paired clients
 - `/changes [n]` — Show recent file changes across the workspace

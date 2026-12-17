@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import getpass
 import json
 import os
 import shlex
@@ -30,7 +31,7 @@ from .mcp import McpRuntime
 from .oauth import OAuthStore
 from .queue import OperatorQueue, QueueItem
 from .server import AnywhereServer
-from .tools.shell import ProcessManager
+from .tools.shell import ProcessManager, validate_sudo_password
 from .tunnel import TunnelError, TunnelHandle, start_tunnel
 from .watcher import ChangeEvent, WorkspaceWatcher, format_relative_age
 from .workspace import Workspace
@@ -130,6 +131,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable opt-in desktop vision & GUI control (screen_capture, list_windows, desktop_action). Requires a GUI session.",
     )
     parser.add_argument(
+        "--allow-sudo",
+        action="store_true",
+        help="Enable opt-in elevated sudo execution for exec_command on Linux/macOS (prompts locally for VM password; kept in memory only).",
+    )
+    parser.add_argument(
         "--allow-insecure-local",
         action="store_true",
         help="Allow http://127.0.0.1 issuer for local testing without HTTPS.",
@@ -158,6 +164,7 @@ def parse_config(argv: Sequence[str] | None = None) -> tuple[argparse.Namespace,
     allow_insecure = bool(args.allow_insecure_local or base.allow_insecure_local)
     auto_funnel = base.auto_funnel if args.auto_funnel is None else bool(args.auto_funnel)
     computer_use = bool(args.computer_use or base.computer_use)
+    allow_sudo = bool(args.allow_sudo or base.allow_sudo)
     poll_interval = args.poll_interval if args.poll_interval is not None else base.poll_interval
     state_dir = (
         Path(args.state_dir).expanduser().resolve()
@@ -180,6 +187,7 @@ def parse_config(argv: Sequence[str] | None = None) -> tuple[argparse.Namespace,
         poll_interval=poll_interval,
         shell=shell,
         computer_use=computer_use,
+        allow_sudo=allow_sudo,
         allow_insecure_local=allow_insecure,
     )
     return args, cfg
@@ -202,6 +210,8 @@ def _print_banner(
         print(f"  Shell     : {processes.default_shell_name} (available: {', '.join(processes.available_shells)})")
     if cfg.computer_use:
         print(f"  Desktop   : {_c('1;33', 'enabled (--computer-use)')}")
+    if cfg.allow_sudo and processes is not None:
+        print(f"  Sudo      : {_c('1;33', f'enabled ({processes.sudo_mode}; VM password never sent to AI)')}")
     print(f"  Board     : {cfg.board_file}")
     print(f"  Local HTTP: http://{cfg.host}:{local_port}")
     if tunnel_handle is not None:
@@ -254,6 +264,47 @@ def _print_queue_items(items: list[QueueItem]) -> None:
         )
 
 
+def _configure_sudo_interactive(processes: ProcessManager, *, headless: bool) -> bool:
+    """Verify passwordless sudo or prompt locally (3 attempts max) for the VM sudo password."""
+    if os.name == "nt":
+        print(_c("31", "Error: --allow-sudo / /sudo is only supported on Linux and macOS."), file=sys.stderr)
+        return False
+
+    ok, reason = validate_sudo_password(None)
+    if ok:
+        processes.set_sudo_passwordless(is_root=(reason == "running as root"))
+        return True
+
+    if headless or not sys.stdin.isatty():
+        print(
+            _c(
+                "31",
+                "Startup error: --allow-sudo in --headless mode requires passwordless sudo (NOPASSWD in /etc/sudoers.d/...) "
+                "or interactive startup to enter the VM password.",
+            ),
+            file=sys.stderr,
+        )
+        return False
+
+    for _attempt in range(3):
+        try:
+            pw = getpass.getpass("VM sudo password (kept in memory only, never sent to AI): ")
+        except (KeyboardInterrupt, EOFError):
+            print("")
+            return False
+        if not pw:
+            print("Cancelled.")
+            return False
+        ok, err = validate_sudo_password(pw)
+        if ok:
+            processes.set_sudo_password(pw)
+            return True
+        print(_c("31", f"Sudo verification failed ({err}). Try again."))
+
+    print(_c("31", "Too many failed sudo password attempts."), file=sys.stderr)
+    return False
+
+
 def _handle_slash_command(
     raw_line: str,
     *,
@@ -262,6 +313,7 @@ def _handle_slash_command(
     watcher: WorkspaceWatcher,
     board: MarkdownBoard,
     queue: OperatorQueue,
+    processes: ProcessManager | None = None,
 ) -> bool:
     """Handle one interactive slash command. Returns False when `/quit` is requested."""
     line = raw_line.strip()
@@ -339,6 +391,7 @@ def _handle_slash_command(
             "  /pair manual [label]   Generate Client ID, Secret, and Pairing Code\n"
             "  /mode ro|edit|full     Switch permission mode live\n"
             "  /desktop [on|off]      Toggle opt-in desktop vision & GUI control live\n"
+            "  /sudo [on|off]         Toggle opt-in elevated sudo execution live\n"
             "  /clients               List paired OAuth clients and active agents\n"
             "  /revoke <id|all>       Revoke a paired client or all clients\n"
             "  /changes [n]           Show last N workspace file changes\n"
@@ -369,6 +422,34 @@ def _handle_slash_command(
         cfg.computer_use = choice == "on"
         badge = _c("32", "ENABLED") if cfg.computer_use else _c("33", "DISABLED")
         print(f"Desktop computer use: {badge}")
+        return True
+
+    if cmd == "/sudo":
+        if not args:
+            mode_note = f" ({processes.sudo_mode})" if (cfg.allow_sudo and processes is not None) else ""
+            state = f"enabled{mode_note}" if cfg.allow_sudo else "disabled"
+            print(f"Elevated sudo is currently {state}. Usage: /sudo on|off")
+            return True
+        choice = args[0].lower()
+        if choice not in {"on", "off"}:
+            print("Usage: /sudo on|off")
+            return True
+        if choice == "off":
+            cfg.allow_sudo = False
+            if processes is not None:
+                processes.clear_sudo()
+            print(_c("33", "Elevated sudo: DISABLED (credentials wiped from memory)"))
+            return True
+        if processes is None:
+            print(_c("31", "ProcessManager unavailable."))
+            return True
+        if _configure_sudo_interactive(processes, headless=False):
+            cfg.allow_sudo = True
+            print(_c("32", f"Elevated sudo: ENABLED ({processes.sudo_mode}; VM password never sent to AI)"))
+        else:
+            cfg.allow_sudo = False
+            processes.clear_sudo()
+            print(_c("33", "Elevated sudo remains DISABLED."))
         return True
 
     if cmd == "/pair":
@@ -435,8 +516,9 @@ def _handle_slash_command(
 
     if cmd == "/status":
         q_counts = queue.counts()
+        sudo_state = processes.sudo_mode if (cfg.allow_sudo and processes is not None) else ("on" if cfg.allow_sudo else "off")
         print(
-            f"Mode={cfg.mode} | desktop={'on' if cfg.computer_use else 'off'} | rev={watcher.rev} | "
+            f"Mode={cfg.mode} | desktop={'on' if cfg.computer_use else 'off'} | sudo={sudo_state} | rev={watcher.rev} | "
             f"board_msgs={board.latest_id} | "
             f"steers={q_counts['pending_steers']} | queue={q_counts['pending_queue']} | "
             f"oauth_clients={len(oauth.list_clients()) if oauth else 0}"
@@ -830,6 +912,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         default_shell=cfg.shell,
         headless=cfg.headless,
     )
+    is_headless = cfg.headless or not sys.stdin.isatty()
+    if cfg.allow_sudo:
+        if not _configure_sudo_interactive(processes, headless=is_headless):
+            processes.clear_sudo()
+            return 2
     runtime = McpRuntime(
         config=cfg,
         workspace=workspace,
@@ -886,7 +973,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     def _request_stop(*_: object) -> None:
         stop_event.set()
 
-    is_headless = cfg.headless or not sys.stdin.isatty()
     sig_names = ("SIGINT", "SIGTERM", "SIGBREAK") if is_headless else ("SIGTERM", "SIGBREAK")
     for sig_name in sig_names:
         sig = getattr(signal, sig_name, None)
@@ -916,6 +1002,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         watcher=watcher,
                         board=board,
                         queue=queue,
+                        processes=processes,
                     )
                     if not keep_going:
                         break
@@ -923,6 +1010,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         remove_runtime_info(cfg.state_dir, expected_pid=os.getpid())
         watcher.stop()
         processes.kill_all()
+        processes.clear_sudo()
         if tunnel_handle is not None:
             tunnel_handle.stop()
         server.stop()

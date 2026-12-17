@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -27,6 +28,10 @@ WINDOWS_GIT_BASH_PATHS: tuple[Path, ...] = (
     Path(r"C:\Program Files (x86)\Git\bin\bash.exe"),
     Path(r"C:\msys64\usr\bin\bash.exe"),
 )
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
 
 
 def truncate_head_tail(text: str, max_chars: int = DEFAULT_MAX_OUTPUT_CHARS) -> str:
@@ -145,7 +150,7 @@ def resolve_shell_invocation(
     resolved = resolve_default_shell(shell)
 
     if resolved == "cmd":
-        if os.name != "nt":
+        if not _is_windows():
             raise ValueError("Shell 'cmd' is only available on Windows.")
         return "cmd", command, {"shell": True}
 
@@ -160,7 +165,7 @@ def resolve_shell_invocation(
         return resolved, args, {"shell": False}
 
     if resolved == "bash":
-        if os.name == "nt":
+        if _is_windows():
             binary = _find_git_bash()
             if not binary:
                 raise ValueError(
@@ -174,7 +179,7 @@ def resolve_shell_invocation(
         return "bash", [binary, "-c", command], {"shell": False}
 
     if resolved == "zsh":
-        if os.name == "nt":
+        if _is_windows():
             git_bash = _find_git_bash()
             zsh_bin = shutil.which("zsh") or (
                 str(Path(git_bash).with_name("zsh.exe")) if git_bash and Path(git_bash).with_name("zsh.exe").is_file() else None
@@ -188,7 +193,7 @@ def resolve_shell_invocation(
         return "zsh", [zsh_bin, "-c", command], {"shell": False}
 
     if resolved == "sh":
-        if os.name == "nt":
+        if _is_windows():
             bash_bin = _find_git_bash()
             if not bash_bin:
                 raise ValueError(
@@ -202,7 +207,7 @@ def resolve_shell_invocation(
         return "sh", [binary, "-c", command], {"shell": False}
 
     if resolved == "wsl":
-        if os.name != "nt":
+        if not _is_windows():
             raise ValueError("Shell 'wsl' is only available on Windows.")
         wsl_bin = shutil.which("wsl")
         if not wsl_bin:
@@ -233,6 +238,43 @@ def _kill_process_tree(proc: subprocess.Popen[Any]) -> None:
             proc.kill()
         except OSError:
             pass
+
+
+def validate_sudo_password(password: str | None) -> tuple[bool, str]:
+    """Validate non-interactive or password-authenticated sudo access on Linux/macOS."""
+    if _is_windows():
+        return False, "sudo is only supported on Linux and macOS."
+    if getattr(os, "geteuid", lambda: -1)() == 0:
+        return True, "running as root"
+    sudo_bin = shutil.which("sudo")
+    if not sudo_bin:
+        return False, "`sudo` binary not found in PATH."
+    if password is None:
+        try:
+            res = subprocess.run(
+                [sudo_bin, "-n", "true"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=5,
+            )
+            if res.returncode == 0:
+                return True, "passwordless sudo active"
+            return False, "password required"
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, f"sudo check failed: {exc}"
+    try:
+        res = subprocess.run(
+            [sudo_bin, "-S", "-k", "-p", "", "-v"],
+            input=(password + "\n").encode("utf-8"),
+            capture_output=True,
+            timeout=10,
+        )
+        if res.returncode == 0:
+            return True, "verified"
+        err = res.stderr.decode("utf-8", errors="replace").strip()
+        return False, err or "incorrect sudo password"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"sudo check failed: {exc}"
 
 
 @dataclass
@@ -272,6 +314,51 @@ class ProcessManager:
         self._default_shell_name = resolve_default_shell(default_shell)
         self._lock = threading.Lock()
         self._sessions: dict[str, ManagedProcess] = {}
+        self._sudo_lock = threading.Lock()
+        self._sudo_password: str | None = None
+        self._sudo_mode: str = "off"
+
+    @property
+    def sudo_mode(self) -> str:
+        with self._sudo_lock:
+            return self._sudo_mode
+
+    def set_sudo_password(self, password: str) -> None:
+        """Store a verified VM sudo password strictly in process memory."""
+        with self._sudo_lock:
+            self._sudo_password = password
+            self._sudo_mode = "password"
+
+    def set_sudo_passwordless(self, is_root: bool = False) -> None:
+        """Mark passwordless sudo or root execution active without storing a secret."""
+        with self._sudo_lock:
+            self._sudo_password = None
+            self._sudo_mode = "root" if is_root else "passwordless"
+
+    def clear_sudo(self) -> None:
+        """Wipe in-memory sudo credentials and invalidate cached sudo timestamps."""
+        with self._sudo_lock:
+            self._sudo_password = None
+            self._sudo_mode = "off"
+        if not _is_windows():
+            sudo_bin = shutil.which("sudo")
+            if sudo_bin:
+                try:
+                    subprocess.run(
+                        [sudo_bin, "-k"],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        timeout=3,
+                    )
+                except Exception:
+                    pass
+
+    def _redact_secret(self, text: str) -> str:
+        with self._sudo_lock:
+            secret = self._sudo_password
+        if secret and secret in text:
+            return text.replace(secret, "[REDACTED]")
+        return text
 
     @property
     def available_shells(self) -> list[str]:
@@ -282,7 +369,7 @@ class ProcessManager:
         return self._default_shell_name
 
     def _spawn_kwargs(self) -> dict[str, Any]:
-        if os.name == "nt":
+        if _is_windows():
             flags = subprocess.CREATE_NEW_PROCESS_GROUP
             if self._headless:
                 flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -299,6 +386,8 @@ class ProcessManager:
         env: dict[str, str] | None = None,
         actor: str = "exec",
         shell: str | None = None,
+        sudo: bool = False,
+        allow_sudo: bool = False,
     ) -> dict[str, Any]:
         if not command or not command.strip():
             raise ValueError("command must be non-empty.")
@@ -308,7 +397,7 @@ class ProcessManager:
         cwd_rel = self._workspace.rel_path(cwd_path)
 
         proc_env = os.environ.copy()
-        if os.name == "nt":
+        if _is_windows():
             proc_env.setdefault("PYTHONUTF8", "1")
             proc_env.setdefault("PYTHONIOENCODING", "utf-8")
         if env:
@@ -322,6 +411,53 @@ class ProcessManager:
             cwd_path=cwd_path,
             background=background,
         )
+
+        stdin_payload: bytes | None = None
+        if sudo:
+            if not allow_sudo:
+                raise PermissionError(
+                    "Elevated sudo execution is disabled. The operator must start Anywhere with --allow-sudo or run /sudo on."
+                )
+            if _is_windows():
+                raise ValueError("sudo=true is only supported on Linux and macOS.")
+            if shell_used in {"cmd", "wsl"}:
+                raise ValueError(f"sudo=true is not supported with shell={shell_used!r}.")
+            if not isinstance(popen_args, list):
+                raise ValueError("sudo=true requires argument-list shell execution.")
+
+            with self._sudo_lock:
+                sudo_mode = self._sudo_mode
+                sudo_password = self._sudo_password
+
+            is_root = getattr(os, "geteuid", lambda: -1)() == 0
+            if not is_root:
+                if sudo_mode == "off":
+                    raise PermissionError(
+                        "Elevated sudo credentials are not armed. Run /sudo on or start with --allow-sudo."
+                    )
+                sudo_bin = shutil.which("sudo")
+                if not sudo_bin:
+                    raise RuntimeError("`sudo` binary was not found in PATH.")
+
+                env_pairs: list[str] = []
+                if not env or "DEBIAN_FRONTEND" not in env:
+                    env_pairs.append("DEBIAN_FRONTEND=noninteractive")
+                if env:
+                    for k, v in env.items():
+                        if isinstance(k, str) and isinstance(v, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+                            env_pairs.append(f"{k}={v}")
+
+                env_bin = shutil.which("env")
+                env_prefix = [env_bin, *env_pairs] if (env_bin and env_pairs) else []
+
+                if sudo_password is not None:
+                    popen_args = [sudo_bin, "-S", "-k", "-p", "", "--", *env_prefix, *popen_args]
+                    stdin_payload = (sudo_password + "\n").encode("utf-8")
+                else:
+                    popen_args = [sudo_bin, "-n", "--", *env_prefix, *popen_args]
+            elif not env or "DEBIAN_FRONTEND" not in env:
+                proc_env.setdefault("DEBIAN_FRONTEND", "noninteractive")
+
         timeout = max(1.0, min(MAX_TIMEOUT_SECONDS, float(timeout_seconds)))
 
         if not background:
@@ -330,7 +466,7 @@ class ProcessManager:
                 popen_args,
                 cwd=str(cwd_path),
                 env=proc_env,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE if stdin_payload is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 **shell_kwargs,
@@ -338,7 +474,10 @@ class ProcessManager:
             )
             timed_out = False
             try:
-                raw_out, _ = proc.communicate(timeout=timeout)
+                if stdin_payload is not None:
+                    raw_out, _ = proc.communicate(input=stdin_payload, timeout=timeout)
+                else:
+                    raw_out, _ = proc.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
                 timed_out = True
                 _kill_process_tree(proc)
@@ -348,11 +487,20 @@ class ProcessManager:
                     raw_out = b""
 
             elapsed = time.monotonic() - start
-            output = truncate_head_tail(raw_out.decode("utf-8", errors="replace"))
+            output = self._redact_secret(truncate_head_tail(raw_out.decode("utf-8", errors="replace")))
             exit_code = proc.returncode
+            if not sudo and allow_sudo and exit_code != 0:
+                low = output.lower()
+                if any(tok in low for tok in ("a password is required", "a terminal is required", "no tty present")):
+                    output += (
+                        "\n[hint: Elevated sudo is enabled — retry exec_command with sudo=true "
+                        "(and omit 'sudo' from the command).]"
+                    )
             self._watcher.scan_once(actor=f"{actor}:exec")
             status_line = (
-                f"[exec: shell={shell_used} | cwd={cwd_rel} | exit={exit_code} | duration={elapsed:.2f}s"
+                f"[exec: shell={shell_used}"
+                + (" | sudo=true" if sudo else "")
+                + f" | cwd={cwd_rel} | exit={exit_code} | duration={elapsed:.2f}s"
                 + (" | TIMED OUT" if timed_out else "")
                 + f" | rev={self._watcher.rev}]"
             )
@@ -362,6 +510,7 @@ class ProcessManager:
                 "exit_code": exit_code,
                 "timed_out": timed_out,
                 "shell": shell_used,
+                "sudo": bool(sudo),
             }
 
         # Background interactive session
@@ -375,6 +524,12 @@ class ProcessManager:
             **shell_kwargs,
             **self._spawn_kwargs(),
         )
+        if stdin_payload is not None and proc.stdin is not None:
+            try:
+                proc.stdin.write(stdin_payload)
+                proc.stdin.flush()
+            except (BrokenPipeError, OSError):
+                pass
         session_id = f"proc-{secrets.token_hex(4)}"
         managed = ManagedProcess(
             session_id=session_id,
@@ -399,7 +554,9 @@ class ProcessManager:
         chunk, running, exit_code = self._drain_session(managed)
         return {
             "text": (
-                f"[background process started: id={session_id} | shell={shell_used} | pid={proc.pid} | cwd={cwd_rel} | "
+                f"[background process started: id={session_id} | shell={shell_used}"
+                + (" | sudo=true" if sudo else "")
+                + f" | pid={proc.pid} | cwd={cwd_rel} | "
                 f"running={running}" + (f" | exit={exit_code}" if not running else "") + "]\n"
                 + (truncate_head_tail(chunk) if chunk else "<no initial output>")
             ),
@@ -408,6 +565,7 @@ class ProcessManager:
             "running": running,
             "exit_code": exit_code,
             "shell": shell_used,
+            "sudo": bool(sudo),
         }
 
     def _reader_loop(self, managed: ManagedProcess) -> None:
@@ -418,7 +576,7 @@ class ProcessManager:
                     chunk = stream.read1(4096) if hasattr(stream, "read1") else stream.read(4096)
                     if not chunk:
                         break
-                    decoded = chunk.decode("utf-8", errors="replace")
+                    decoded = self._redact_secret(chunk.decode("utf-8", errors="replace"))
                     with managed.cond:
                         managed.buffer += decoded
                         if len(managed.buffer) > MAX_BG_BUFFER_CHARS:

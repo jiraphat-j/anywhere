@@ -211,6 +211,10 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
                     "enum": list(VALID_SHELLS),
                     "description": "Optional shell override ('auto', 'powershell', 'pwsh', 'bash', 'zsh', 'wsl', 'cmd', 'sh').",
                 },
+                "sudo": {
+                    "type": "boolean",
+                    "description": "Run the command as root via sudo on Linux/macOS (requires operator opt-in via --allow-sudo or /sudo on; omit 'sudo' inside command).",
+                },
                 "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 300, "description": "Timeout in seconds for foreground runs (default 60)."},
                 "background": {"type": "boolean", "description": "Start as a background interactive session (default false)."},
                 "env": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Extra environment variables."},
@@ -439,6 +443,11 @@ class McpRuntime:
             if self._config.computer_use
             else ""
         )
+        sudo_note = (
+            "Elevated sudo is ENABLED on this host: pass `sudo: true` on `exec_command` to install system packages or run root commands (do NOT prefix `sudo` inside `command`). "
+            if self._config.allow_sudo
+            else ""
+        )
         return (
             f"Connected to Anywhere ({__version__}) at workspace '{self._workspace.primary_root.name}' "
             f"(permission mode: {self._config.mode}). "
@@ -448,7 +457,7 @@ class McpRuntime:
             "write_file, edit_file, apply_patch, manage_file, glob_files, todo_list, web_fetch, and exec_command "
             "(with optional `shell` like 'powershell', 'pwsh', 'bash', 'zsh', 'wsl', or 'cmd') "
             "to explore, plan, write, edit, delete, and run code. "
-            f"{desktop_note}"
+            f"{desktop_note}{sudo_note}"
             "Every read_file and list_dir response includes live file metadata (modified ISO timestamp, age, sha256, and last actor). "
             f"Use `agent_board` (stored at `{self._board_rel}`) and `workspace_changes` to coordinate with other AIs working on the same workspace. "
             "If a tool response contains [LIVE OPERATOR STEER], apply the human's steering instruction immediately before continuing. "
@@ -606,7 +615,9 @@ class McpRuntime:
             return str(args["path"])
         if "command" in args:
             cmd = str(args["command"]).strip().replace("\n", " ")
-            return cmd[:60] + ("..." if len(cmd) > 60 else "")
+            prefix = "SUDO: " if args.get("sudo") else ""
+            preview = cmd[:60] + ("..." if len(cmd) > 60 else "")
+            return f"{prefix}{preview}"
         if "query" in args:
             return repr(args["query"])
         if "action" in args:
@@ -784,6 +795,8 @@ class McpRuntime:
                 env=args.get("env") if isinstance(args.get("env"), dict) else None,
                 actor=actor,
                 shell=str(args["shell"]) if args.get("shell") is not None else None,
+                sudo=bool(args.get("sudo", False)),
+                allow_sudo=bool(self._config.allow_sudo),
             )["text"]
 
         if name == "process_io":
