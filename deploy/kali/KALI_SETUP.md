@@ -39,6 +39,8 @@ Or run one-off without an alias via `PYTHONPATH`:
 PYTHONPATH=~/anywhere python3 -m anywhere ~/workspace --tunnel tailscale
 ```
 
+*(Security note: when exiting with `/quit` or `Ctrl+C`, Anywhere automatically runs `tailscale funnel --https=443 off` so your VM is not left publicly exposed; pass `--keep-funnel` if you want Funnel to stay open, and run `/lock` in the CLI anytime to close an active pairing window early.)*
+
 ---
 
 ## 2. Option C: Kali VM Folder + Caddy/Nginx + `systemd`

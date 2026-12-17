@@ -257,6 +257,29 @@ class OAuthStore:
                 "expires_in": PAIRING_TTL_SECONDS,
             }
 
+    def is_pairing_active(self) -> bool:
+        """Return True if a pairing window is currently open and not locked."""
+        with self._lock:
+            data = self._load()
+            pair = data.get("pending_pair")
+            if not isinstance(pair, dict):
+                return False
+            return (
+                time.time() < float(pair.get("until", 0))
+                and int(pair.get("tries", 0)) < MAX_PIN_TRIES
+            )
+
+    def disarm(self) -> bool:
+        """Close any active pairing window immediately and prune unpaired clients."""
+        with self._lock:
+            data = self._load()
+            if data.get("pending_pair") is None:
+                return False
+            data["pending_pair"] = None
+            self._prune_unpaired_clients(data)
+            self._save(data)
+            return True
+
     def register(self, *, redirects: list[str], auth_method: str) -> dict[str, Any]:
         """Dynamic Client Registration during an active pairing window."""
         with self._lock:

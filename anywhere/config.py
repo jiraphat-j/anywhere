@@ -52,6 +52,7 @@ class Config:
     issuer: str | None = None
     tunnel: TunnelKind = "none"
     auto_funnel: bool = True
+    keep_funnel: bool = False
     bearer_token: str | None = None
     state_dir: Path = field(default_factory=lambda: default_state_dir(Path.cwd()))
     board_file: str = ".anywhere-board.md"
@@ -107,6 +108,7 @@ class Config:
         board_file = (source.get("ANYWHERE_BOARD_FILE") or ".anywhere-board.md").strip()
         allow_insecure = _parse_bool(source.get("ANYWHERE_ALLOW_INSECURE_LOCAL"), False)
         auto_funnel = _parse_bool(source.get("ANYWHERE_AUTO_FUNNEL"), True)
+        keep_funnel = _parse_bool(source.get("ANYWHERE_KEEP_FUNNEL"), False)
         poll_raw = (source.get("ANYWHERE_POLL_INTERVAL") or "1.0").strip()
         poll_interval = float(poll_raw)
         shell_raw = (source.get("ANYWHERE_SHELL") or "auto").strip().lower()
@@ -121,6 +123,7 @@ class Config:
             issuer=issuer,
             tunnel=tunnel,
             auto_funnel=auto_funnel,
+            keep_funnel=keep_funnel,
             bearer_token=bearer,
             state_dir=state_dir,
             board_file=board_file,

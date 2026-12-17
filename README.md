@@ -218,6 +218,15 @@ Prefer **Kali Linux** for Linux VMs? See [deploy/kali/KALI_SETUP.md](deploy/kali
 
 ---
 
+## Security & Public Exposure Hardening
+
+- **Zero file serving & minimal `/health`:** Unknown paths return `404`; `/health` returns only `{"ok": true}` without leaking workspace names, modes, versions, or paired client counts.
+- **Hidden `Server` & hardening headers:** Suppresses Python/`BaseHTTP` banners, sends `X-Robots-Tag: noindex, nofollow`, and adds `Strict-Transport-Security` on HTTPS issuers.
+- **Per-IP rate limiting & quiet logs:** Bounded sliding-window throttling limits `404` scanners, `/mcp` brute-force probes, and `/register` / `/authorize` / `/token` bursts (`429` + `Retry-After`), counts `blocked_probes` (viewable in `/status` and `/_admin/status`), and keeps noisy scanner `404`s out of the live terminal feed.
+- **Locked pairing & auto-closing Tailscale Funnel:** `GET /authorize` returns `403` whenever no 5-minute pairing window is active (close early anytime with `/lock` or `/pair close`), and `--tunnel tailscale` automatically runs `tailscale funnel --https=443 off` on exit (pass `--keep-funnel` for always-on servers).
+
+---
+
 ## Connecting Gemini App (Custom App)
 
 1. Start `anywhere` with `--tunnel tailscale` (recommended permanent URL), `--url https://...`, or `--tunnel cloudflared`.
@@ -244,6 +253,7 @@ Prefer **Kali Linux** for Linux VMs? See [deploy/kali/KALI_SETUP.md](deploy/kali
 - `/queue [list|all|cancel <id>|clear]` — View, cancel, or clear queued tasks and steers
 - `/pair [label]` — Open a 5-minute pairing window for another Gemini client
 - `/pair manual [label]` — Print manual Client ID, Client Secret, and Pairing code
+- `/lock` (or `/pair close`) — Close an open pairing window immediately
 - `/mode ro|edit|full` — Switch permission mode live without restarting
 - `/desktop [on|off]` — Enable or disable opt-in computer use (`screen_capture`, `list_windows`, `desktop_action`) live
 - `/sudo [on|off]` — Enable or disable opt-in elevated `sudo` execution live on Linux/macOS (prompts locally via `getpass`; password stays in memory only, never sent to AI, and is wiped on `/sudo off` or `/quit`)
@@ -252,5 +262,5 @@ Prefer **Kali Linux** for Linux VMs? See [deploy/kali/KALI_SETUP.md](deploy/kali
 - `/changes [n]` — Show recent file changes across the workspace
 - `/board [n]` — Show recent Markdown board messages
 - `/say [@agent] <message>` — Post a message from you (`human`) onto `.anywhere-board.md`
-- `/status` — Show mode, current workspace `rev`, and client count
-- `/quit` — Clean shutdown (stops watcher, tunnel, and child processes)
+- `/status` — Show mode, sudo/pairing state, `rev`, `oauth_clients`, and `blocked_probes`
+- `/quit` — Clean shutdown (stops watcher, closes Tailscale Funnel unless `--keep-funnel`, wipes sudo, and stops child processes)

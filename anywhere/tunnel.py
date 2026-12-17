@@ -218,7 +218,12 @@ def _decode_proc_text(raw: str | bytes | None) -> str:
     return raw
 
 
-def _start_tailscale(local_port: int, *, auto_funnel: bool = True) -> TunnelHandle:
+def _start_tailscale(
+    local_port: int,
+    *,
+    auto_funnel: bool = True,
+    keep_funnel: bool = False,
+) -> TunnelHandle:
     binary = _find_binary(
         "tailscale",
         WINDOWS_TAILSCALE_PATHS,
@@ -334,17 +339,32 @@ def _start_tailscale(local_port: int, *, auto_funnel: bool = True) -> TunnelHand
             raise TunnelError(f"tailscale funnel failed: {combined}")
 
     verified = _probe_tunnel_health(issuer, deadline=time.monotonic() + 12.0)
+    lifecycle_note = "stays open on exit (--keep-funnel)" if keep_funnel else "auto-closes on exit"
     if verified:
-        note = "Tailscale Funnel (permanent HTTPS, verified reachable)"
+        note = f"Tailscale Funnel (permanent HTTPS, verified reachable; {lifecycle_note})"
     elif auto_funnel:
-        note = f"Tailscale Funnel configured (first-time TLS cert may take ~15s; verify {issuer}/health)"
+        note = (
+            f"Tailscale Funnel configured ({lifecycle_note}; first-time TLS cert may take ~15s; "
+            f"verify {issuer}/health)"
+        )
     else:
         note = f"Tailscale Funnel not verified — run `{display_cmd}`"
+
+    def _stop_funnel() -> None:
+        try:
+            subprocess.run(
+                [binary, "funnel", "--https=443", "off"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
     return TunnelHandle(
         kind="tailscale",
         issuer=issuer,
-        stop_fn=lambda: None,
+        stop_fn=_stop_funnel if (auto_funnel and not keep_funnel) else (lambda: None),
         note=note,
     )
 
@@ -356,12 +376,13 @@ def start_tunnel(
     explicit_url: str | None = None,
     allow_insecure_local: bool = False,
     auto_funnel: bool = True,
+    keep_funnel: bool = False,
 ) -> TunnelHandle | None:
     """Resolve or start the external HTTPS endpoint for Gemini OAuth/MCP."""
     if kind == "cloudflared":
         return _start_cloudflared(local_port)
     if kind == "tailscale":
-        return _start_tailscale(local_port, auto_funnel=auto_funnel)
+        return _start_tailscale(local_port, auto_funnel=auto_funnel, keep_funnel=keep_funnel)
     if explicit_url:
         issuer = _validate_https_url(explicit_url, allow_insecure_local=allow_insecure_local)
         return TunnelHandle(kind="none", issuer=issuer, stop_fn=lambda: None, note="Direct HTTPS ingress")

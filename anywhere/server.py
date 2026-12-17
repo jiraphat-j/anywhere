@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from collections import deque
 import hmac
 import html
 import json
@@ -10,6 +11,7 @@ import platform
 import re
 import secrets
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
@@ -65,9 +67,42 @@ def _parse_single_values(raw: str) -> dict[str, str]:
     return out
 
 
+class RateLimiter:
+    """Bounded per-(bucket, client_ip) sliding-window rate limiter using stdlib only."""
+
+    def __init__(self, *, max_keys: int = 4096) -> None:
+        self._max_keys = max(64, int(max_keys))
+        self._lock = threading.Lock()
+        self._events: dict[tuple[str, str], deque[float]] = {}
+
+    def allow(self, bucket: str, key: str, *, limit: int, window_seconds: float = 60.0) -> bool:
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        full_key = (bucket, key or "unknown")
+        with self._lock:
+            q = self._events.get(full_key)
+            if q is None:
+                if len(self._events) >= self._max_keys:
+                    # Prune keys whose window has fully expired first, else drop oldest key.
+                    expired = [k for k, dq in self._events.items() if not dq or dq[-1] <= cutoff]
+                    for ek in expired[:256]:
+                        self._events.pop(ek, None)
+                    while len(self._events) >= self._max_keys:
+                        self._events.pop(next(iter(self._events)), None)
+                q = deque()
+                self._events[full_key] = q
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if len(q) >= limit:
+                return False
+            q.append(now)
+            return True
+
+
 class AnywhereHttpServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 64
 
     def __init__(self, server_address: tuple[str, int], controller: "AnywhereServer") -> None:
         self.controller = controller
@@ -76,10 +111,29 @@ class AnywhereHttpServer(ThreadingHTTPServer):
 
 class _RequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
+    timeout = 15.0
+
+    def version_string(self) -> str:
+        # Omit Python / BaseHTTPServer version banner from Server response headers.
+        return "http"
 
     def log_message(self, format: str, *args: Any) -> None:
         # Suppress noisy stdlib stderr HTTP logs; CLI/activity stream handles output cleanly.
         return
+
+    def _client_ip(self) -> str:
+        peer = self.client_address[0] if self.client_address else ""
+        if peer in LOOPBACK_IPS:
+            for hdr in ("CF-Connecting-IP", "X-Real-IP"):
+                val = (self.headers.get(hdr) or "").strip()
+                if val:
+                    return val[:128]
+            xff = (self.headers.get("X-Forwarded-For") or "").strip()
+            if xff:
+                first = xff.split(",", 1)[0].strip()
+                if first:
+                    return first[:128]
+        return peer
 
     def _send_bytes(
         self,
@@ -93,7 +147,11 @@ class _RequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Robots-Tag", "noindex, nofollow")
         self.send_header("Referrer-Policy", "no-referrer")
+        ctrl = getattr(self.server, "controller", None)
+        if ctrl is not None and ctrl.oauth is not None and ctrl.oauth.issuer.startswith("https://"):
+            self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
         if headers:
             for k, v in headers.items():
                 self.send_header(k, v)
@@ -111,8 +169,13 @@ class _RequestHandler(BaseHTTPRequestHandler):
     ) -> None:
         if ctrl.on_http is None:
             return
-        is_oauth_path = path.startswith("/.well-known/") or path in {"/register", "/authorize", "/token"}
-        if not is_oauth_path and (status < 400 or path.startswith("/_admin/") or path == "/health"):
+        is_known = (
+            path.startswith("/.well-known/")
+            or path in {"/register", "/authorize", "/token", "/mcp"}
+        )
+        if path.startswith("/_admin/") or path == "/health":
+            return
+        if not is_known and status not in {403, 429} and status < 500:
             return
         try:
             ctrl.on_http(method, path, status, detail)
@@ -210,20 +273,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         if method in {"GET", "HEAD"} and path == "/health":
-            oauth = ctrl.oauth
-            self._send_json(
-                200,
-                {
-                    "ok": True,
-                    "name": "anywhere",
-                    "version": __version__,
-                    "mode": ctrl.config.mode,
-                    "workspace": ctrl.runtime._workspace.primary_root.name,
-                    "rev": ctrl.runtime._watcher.rev,
-                    "clients": len(oauth.list_clients()) if oauth else 0,
-                    "issuer": oauth.issuer if oauth else None,
-                },
-            )
+            self._send_json(200, {"ok": True})
             return
 
         if path == "/mcp":
@@ -236,7 +286,12 @@ class _RequestHandler(BaseHTTPRequestHandler):
 
         oauth = ctrl.oauth
         if oauth is None:
-            self._notify_http(ctrl, method, path, 404, "oauth_disabled")
+            ctrl.record_blocked_probe()
+            client_ip = self._client_ip()
+            if not ctrl.rate_limiter.allow("not_found", client_ip, limit=30, window_seconds=60.0):
+                self._notify_http(ctrl, method, path, 429, "scanner_throttled")
+                self._send_json(429, {"error": "rate_limited"}, headers={"Retry-After": "60"})
+                return
             self._send_json(404, {"error": "oauth_disabled"})
             return
 
@@ -267,8 +322,14 @@ class _RequestHandler(BaseHTTPRequestHandler):
         return None
 
     def _handle_mcp(self, method: str, ctrl: AnywhereServer) -> None:
+        client_ip = self._client_ip()
         actor = self._authenticate_mcp(ctrl)
         if actor is None:
+            if not ctrl.rate_limiter.allow("mcp_unauth", client_ip, limit=20, window_seconds=60.0):
+                ctrl.record_blocked_probe()
+                self._notify_http(ctrl, method, "/mcp", 429, "rate_limited")
+                self._send_json(429, {"error": "rate_limited"}, headers={"Retry-After": "60"})
+                return
             www_auth = (
                 f'Bearer resource_metadata="{ctrl.oauth.metadata_url}"'
                 if ctrl.oauth is not None
@@ -276,6 +337,11 @@ class _RequestHandler(BaseHTTPRequestHandler):
             )
             self._notify_http(ctrl, method, "/mcp", 401, "unauthorized")
             self._send_json(401, {"error": "invalid_token"}, headers={"WWW-Authenticate": www_auth})
+            return
+
+        if not ctrl.rate_limiter.allow("mcp", client_ip, limit=300, window_seconds=60.0):
+            self._notify_http(ctrl, method, "/mcp", 429, "rate_limited")
+            self._send_json(429, {"error": "rate_limited"}, headers={"Retry-After": "60"})
             return
 
         if method != "POST":
@@ -357,6 +423,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
                     "available_shells": ctrl.runtime._processes.available_shells,
                     "computer_use": ctrl.config.computer_use,
                     "allow_sudo": bool(ctrl.config.allow_sudo),
+                    "blocked_probes": ctrl.blocked_probes,
                     "queue_counts": ctrl.runtime._queue.counts(),
                 },
             )
@@ -622,6 +689,14 @@ class _RequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path in {"/register", "/authorize", "/token"}:
+            client_ip = self._client_ip()
+            if not ctrl.rate_limiter.allow("auth", client_ip, limit=25, window_seconds=60.0):
+                ctrl.record_blocked_probe()
+                self._notify_http(ctrl, method, path, 429, "rate_limited")
+                self._send_json(429, {"error": "rate_limited"}, headers={"Retry-After": "60"})
+                return
+
         if method == "POST" and path == "/register" and not query:
             ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
             if ctype != "application/json":
@@ -659,6 +734,11 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 or resource != oauth.resource
             ):
                 raise OAuthError("invalid authorize query")
+            if not oauth.is_pairing_active():
+                ctrl.record_blocked_probe()
+                self._notify_http(ctrl, method, path, 403, "pairing_closed")
+                self._send_json(403, {"error": "pairing_closed"})
+                return
             self._notify_http(ctrl, method, path, 200, "approval_page")
             self._send_html(200, self._render_approval_page(oauth, ctrl, params, retry=False))
             return
@@ -770,7 +850,12 @@ class _RequestHandler(BaseHTTPRequestHandler):
 
             raise OAuthError("unsupported grant_type")
 
-        self._notify_http(ctrl, method, path, 404, "not_found")
+        ctrl.record_blocked_probe()
+        client_ip = self._client_ip()
+        if not ctrl.rate_limiter.allow("not_found", client_ip, limit=30, window_seconds=60.0):
+            self._notify_http(ctrl, method, path, 429, "scanner_throttled")
+            self._send_json(429, {"error": "rate_limited"}, headers={"Retry-After": "60"})
+            return
         self._send_json(404, {"error": "not_found"})
 
 
@@ -791,8 +876,21 @@ class AnywhereServer:
         self.oauth = oauth
         self.admin_token = admin_token or secrets.token_urlsafe(32)
         self.on_http = on_http
+        self.rate_limiter = RateLimiter()
+        self._probe_lock = threading.Lock()
+        self._blocked_probes = 0
         self._httpd: AnywhereHttpServer | None = None
         self._thread: threading.Thread | None = None
+
+    @property
+    def blocked_probes(self) -> int:
+        with self._probe_lock:
+            return self._blocked_probes
+
+    def record_blocked_probe(self) -> int:
+        with self._probe_lock:
+            self._blocked_probes += 1
+            return self._blocked_probes
 
     @property
     def port(self) -> int:

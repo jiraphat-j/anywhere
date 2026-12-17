@@ -120,6 +120,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_false",
         help="When using --tunnel tailscale, skip running `tailscale funnel` automatically (if managed manually/with sudo).",
     )
+    parser.add_argument(
+        "--keep-funnel",
+        action="store_true",
+        help="Keep Tailscale Funnel open after Anywhere exits (default: auto-close Funnel on exit).",
+    )
     parser.add_argument("--url", default=None, help="Public HTTPS origin (e.g. https://vm.example.com) when behind reverse proxy/Tailscale.")
     parser.add_argument("--bearer", default=None, help="Optional static Bearer token for non-OAuth MCP clients.")
     parser.add_argument("--board-file", default=None, help="Shared Markdown board filename in workspace root (default: .anywhere-board.md).")
@@ -163,6 +168,7 @@ def parse_config(argv: Sequence[str] | None = None) -> tuple[argparse.Namespace,
     board_file = args.board_file or base.board_file
     allow_insecure = bool(args.allow_insecure_local or base.allow_insecure_local)
     auto_funnel = base.auto_funnel if args.auto_funnel is None else bool(args.auto_funnel)
+    keep_funnel = bool(args.keep_funnel or base.keep_funnel)
     computer_use = bool(args.computer_use or base.computer_use)
     allow_sudo = bool(args.allow_sudo or base.allow_sudo)
     poll_interval = args.poll_interval if args.poll_interval is not None else base.poll_interval
@@ -180,6 +186,7 @@ def parse_config(argv: Sequence[str] | None = None) -> tuple[argparse.Namespace,
         issuer=issuer,
         tunnel=tunnel,
         auto_funnel=auto_funnel,
+        keep_funnel=keep_funnel,
         bearer_token=bearer,
         state_dir=state_dir,
         board_file=board_file,
@@ -314,6 +321,7 @@ def _handle_slash_command(
     board: MarkdownBoard,
     queue: OperatorQueue,
     processes: ProcessManager | None = None,
+    server: AnywhereServer | None = None,
 ) -> bool:
     """Handle one interactive slash command. Returns False when `/quit` is requested."""
     line = raw_line.strip()
@@ -389,6 +397,7 @@ def _handle_slash_command(
             "  /queue [list|all|cancel <id>|clear]  Inspect or cancel queued inputs\n"
             "  /pair [label]          Open a 5m pairing window for another Gemini chat\n"
             "  /pair manual [label]   Generate Client ID, Secret, and Pairing Code\n"
+            "  /lock                  Close any open pairing window immediately\n"
             "  /mode ro|edit|full     Switch permission mode live\n"
             "  /desktop [on|off]      Toggle opt-in desktop vision & GUI control live\n"
             "  /sudo [on|off]         Toggle opt-in elevated sudo execution live\n"
@@ -452,9 +461,21 @@ def _handle_slash_command(
             print(_c("33", "Elevated sudo remains DISABLED."))
         return True
 
+    if cmd == "/lock":
+        if oauth is None:
+            print("OAuth is inactive.")
+            return True
+        closed = oauth.disarm()
+        print(_c("32", "Pairing window locked (closed).") if closed else "Pairing window was already closed.")
+        return True
+
     if cmd == "/pair":
         if oauth is None:
             print(_c("33", "OAuth is inactive (no HTTPS issuer). Start with --tunnel tailscale, --tunnel cloudflared, or --url https://..."))
+            return True
+        if args and args[0].lower() in {"close", "cancel", "lock"}:
+            closed = oauth.disarm()
+            print(_c("32", "Pairing window locked (closed).") if closed else "Pairing window was already closed.")
             return True
         manual = False
         label: str | None = None
@@ -517,11 +538,13 @@ def _handle_slash_command(
     if cmd == "/status":
         q_counts = queue.counts()
         sudo_state = processes.sudo_mode if (cfg.allow_sudo and processes is not None) else ("on" if cfg.allow_sudo else "off")
+        pairing_state = ("open" if oauth.is_pairing_active() else "closed") if oauth is not None else "off"
+        probes_part = f" | blocked_probes={server.blocked_probes}" if server is not None else ""
         print(
-            f"Mode={cfg.mode} | desktop={'on' if cfg.computer_use else 'off'} | sudo={sudo_state} | rev={watcher.rev} | "
-            f"board_msgs={board.latest_id} | "
+            f"Mode={cfg.mode} | desktop={'on' if cfg.computer_use else 'off'} | sudo={sudo_state} | "
+            f"pairing={pairing_state} | rev={watcher.rev} | board_msgs={board.latest_id} | "
             f"steers={q_counts['pending_steers']} | queue={q_counts['pending_queue']} | "
-            f"oauth_clients={len(oauth.list_clients()) if oauth else 0}"
+            f"oauth_clients={len(oauth.list_clients()) if oauth else 0}{probes_part}"
         )
         return True
 
@@ -940,6 +963,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             explicit_url=cfg.issuer,
             allow_insecure_local=cfg.allow_insecure_local,
             auto_funnel=cfg.auto_funnel,
+            keep_funnel=cfg.keep_funnel,
         )
         if tunnel_handle is not None:
             oauth = OAuthStore(cfg.state_dir / "oauth.json", tunnel_handle.issuer)
@@ -1003,6 +1027,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         board=board,
                         queue=queue,
                         processes=processes,
+                        server=server,
                     )
                     if not keep_going:
                         break
