@@ -1,6 +1,6 @@
 # Anywhere
 
-Zero-dependency Python MCP + Gemini App OAuth bridge for running AI coding agents on any VM or container, with real-time multi-AI file awareness and Markdown collaboration.
+Zero-dependency Python MCP + multi-provider OAuth bridge (ChatGPT, Gemini, Claude, and any OpenAI-compatible or CLI agent) for running AI coding agents on any VM or container, with a **model-agnostic Planner/Worker Orchestrator**, real-time multi-AI file awareness, and Markdown collaboration.
 
 ## Why Anywhere?
 
@@ -15,7 +15,13 @@ Zero-dependency Python MCP + Gemini App OAuth bridge for running AI coding agent
   - Background watcher captures both tool edits and external/script edits automatically.
   - Shared Markdown board (`.anywhere-board.md`) lets multiple AIs post notes, bug findings, and handoffs via `agent_board` (and read them as normal `.md` files).
   - Live updates from other AIs are automatically appended to tool responses so normal Gemini chats stay in sync.
-- **Gemini App OAuth 2.0 ready:** Built-in RFC 9728 + RFC 8414 + Dynamic Client Registration + PKCE (`S256`) + Google redirect allowlist + human pairing code (`XXXX-XXXX-XXXX`), supporting **multiple paired clients at once**.
+- **Model-Agnostic Planner/Worker Orchestrator (v0.2.0 — Save Reasoning Quota):**
+  - Save high-reasoning model usage by designating any connected AI as a read-only `planner` (`/planner <agent>`) and faster/cheaper AIs as `worker`s (`/worker <agent>`).
+  - Compact 1-call context & binary tools: `repo_map`, `export_artifact`, `write_binary`, and `run_python`.
+  - Structured execution loop: `plan_submit` (dependency-aware parallel steps, file-scope locks, `verify_cmd`, `replan_if` triggers) → `worker_claim` → `worker_step` (self-heals up to `max_retries=2`, then escalates) → `plan_review` (compact diff packet) → `plan_decide` (`approve`/`continue`/`revise`/`cancel`).
+  - Auto-executes by default; pass `--require-approval` for manual `/approve` gates, and `/planner-edit on` to let the Planner edit directly.
+  - **Hybrid Local Worker Loop (`anywhere worker`):** Run unattended local workers using either an OpenAI-compatible HTTP endpoint (`--model`, `--base-url`, `--api-key-env`) or an external CLI command hook (`--cmd`).
+- **Multi-Provider OAuth 2.0/2.1 Ready:** Built-in RFC 9728 + RFC 8414 + RFC 9207 `iss` + Dynamic Client Registration + PKCE (`S256`) supporting **ChatGPT**, **Gemini**, **Claude**, and custom hosts (`--allow-redirect-host`). Paired tokens persist per HTTPS URL (`~/.anywhere/oauth/`) across repo switches with a 60s refresh grace window (use `--isolate-oauth` to isolate per folder).
 
 ---
 
@@ -37,7 +43,7 @@ Zero-dependency Python MCP + Gemini App OAuth bridge for running AI coding agent
 
 ## Quick Start (Recommended: Tailscale Funnel — Pair Once)
 
-Using **Tailscale Funnel** gives your machine or VM a **permanent `https://<node>.ts.net` URL**, so your OAuth pairing stays saved in `~/.anywhere/<workspace-hash>/oauth.json` and you never need to re-register in Gemini after restarts. *(No Tailscale? Use `--tunnel cloudflared` for quick ephemeral tests or `--url https://...` with Caddy/Nginx.)*
+Using **Tailscale Funnel** gives your machine or VM a **permanent `https://<node>.ts.net` URL**, so your OAuth pairing stays saved in `~/.anywhere/oauth/` and you never need to re-register after restarts or when switching folders. *(No Tailscale? Use `--tunnel cloudflared` for quick ephemeral tests or `--url https://...` with Caddy/Nginx.)*
 
 > [!IMPORTANT]
 > Enable **MagicDNS** and **HTTPS Certificates** + **Funnel** once for your tailnet at [login.tailscale.com/admin/dns](https://login.tailscale.com/admin/dns). If Funnel is not enabled yet, Anywhere prints the exact Tailscale activation link for you to click.
@@ -248,10 +254,14 @@ Prefer **Kali Linux** for Linux VMs? See [deploy/kali/KALI_SETUP.md](deploy/kali
 
 ## CLI Commands (Interactive Mode)
 
+- `/planner <agent>` — Designate an agent as read-only Planner (saves reasoning quota; delegates via `plan_submit`)
+- `/worker <agent>` — Designate an agent as executing Worker (`worker_claim` / `worker_step`)
+- `/role <agent> <planner|worker|reviewer|general>` — Assign role live
+- `/roles` | `/plan` | `/approve` | `/planner-edit [on|off]` — Inspect roles/plan, approve gated plans, or toggle direct Planner edits
 - `/steer [@agent] <message>` — Inject an urgent live steering instruction into the AI's very next tool response
 - `/queue [@agent] <task>` — Queue an ordered follow-up task for the AI to pull via `operator_queue(action="next")`
 - `/queue [list|all|cancel <id>|clear]` — View, cancel, or clear queued tasks and steers
-- `/pair [label]` — Open a 5-minute pairing window for another Gemini client
+- `/pair [label]` — Open a 5-minute pairing window for another AI client (ChatGPT, Gemini, Claude)
 - `/pair manual [label]` — Print manual Client ID, Client Secret, and Pairing code
 - `/lock` (or `/pair close`) — Close an open pairing window immediately
 - `/mode ro|edit|full` — Switch permission mode live without restarting
@@ -264,3 +274,27 @@ Prefer **Kali Linux** for Linux VMs? See [deploy/kali/KALI_SETUP.md](deploy/kali
 - `/say [@agent] <message>` — Post a message from you (`human`) onto `.anywhere-board.md`
 - `/status` — Show mode, sudo/pairing state, `rev`, `oauth_clients`, and `blocked_probes`
 - `/quit` — Clean shutdown (stops watcher, closes Tailscale Funnel unless `--keep-funnel`, wipes sudo, and stops child processes)
+
+---
+
+## Model-Agnostic Planner / Worker Orchestrator (Save High-Tier Quota)
+
+Use any high-reasoning AI (Web UI or API) as your `planner`, and pair faster/cheaper Web UI tabs **or** local workers as `worker`s:
+
+1. **Assign roles in the `anywhere` console:**
+   ```text
+   /planner planner-1
+   /worker worker-1
+   /worker worker-2
+   ```
+2. **Planner turn:** Pass `agent: "planner-1"` — calls `repo_map()` to inspect the repo in 1 turn, then `plan_submit(goal=..., steps=[...], replan_if=[...])`. Workers edit/test while the Planner stays read-only (override with `/planner-edit on` or `--planner-edit`).
+3. **Worker loop (Web UI tab):** Pass `agent: "worker-1"` — calls `worker_claim(wait_seconds=20)`, executes & verifies the step (file-scope locked to prevent overlapping edits), self-heals up to `max_retries=2`, and reports via `worker_step(action="complete"|"fail"|"handback")`.
+4. **Or run a Hybrid Local Worker (`anywhere worker`):**
+   ```sh
+   # OpenAI-compatible HTTP endpoint (works with OpenAI, Gemini compat, Ollama, vLLM, OpenRouter)
+   anywhere worker --name worker-1 --root /path/to/repo --model <model> --base-url http://localhost:11434/v1
+
+   # External CLI agent hook (substitutes {prompt_file}, {step_json}, {workspace}, {step_id}, {title})
+   anywhere worker --name worker-2 --root /path/to/repo --cmd 'my-agent-cli --prompt-file "{prompt_file}"'
+   ```
+5. **Planner review:** Once steps finish, hit a `review_after` checkpoint, exhaust retries, or trigger `handback`, the Planner calls `plan_review()` for a compact digest + trimmed git diff, then finishes with `plan_decide(decision="approve"|"continue"|"revise"|"cancel")`.

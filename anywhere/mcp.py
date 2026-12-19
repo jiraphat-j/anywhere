@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import platform
+import re
 import sys
 import threading
 from typing import Any, Callable
@@ -10,9 +12,11 @@ from typing import Any, Callable
 from . import __version__
 from .board import MarkdownBoard
 from .config import VALID_SHELLS, Config, PermissionMode
+from .orchestrator import VALID_DECISIONS, PlanOrchestrator
 from .queue import OperatorQueue
 from .tools.desktop import DesktopController
 from .tools.files import edit_file, list_dir, manage_file, read_file, write_file
+from .tools.orchestrator_tools import export_artifact, repo_map, run_python, write_binary
 from .tools.patch import apply_patch
 from .tools.search import glob_files, search_files
 from .tools.shell import ProcessManager
@@ -28,16 +32,33 @@ RO_TOOLS = (
     "list_dir",
     "search_files",
     "glob_files",
+    "repo_map",
+    "export_artifact",
+    "plan_review",
     "workspace_changes",
     "agent_board",
     "operator_queue",
     "todo_list",
     "web_fetch",
 )
-EDIT_TOOLS = ("write_file", "edit_file", "apply_patch", "manage_file")
-FULL_TOOLS = ("exec_command", "process_io")
+EDIT_TOOLS = (
+    "write_file",
+    "write_binary",
+    "edit_file",
+    "apply_patch",
+    "manage_file",
+    "plan_submit",
+    "plan_decide",
+    "worker_claim",
+    "worker_step",
+)
+FULL_TOOLS = ("exec_command", "run_python", "process_io")
 DESKTOP_RO_TOOLS = ("screen_capture", "list_windows")
 DESKTOP_FULL_TOOLS = ("desktop_action",)
+
+PLANNER_ALLOWED_TOOLS: frozenset[str] = frozenset(RO_TOOLS + ("plan_submit", "plan_decide"))
+REVIEWER_ALLOWED_TOOLS: frozenset[str] = frozenset(RO_TOOLS)
+_PATCH_PATH_RE = re.compile(r"^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+(.+?)\s*$", re.MULTILINE)
 
 MODE_ALLOWED_TOOLS: dict[PermissionMode, frozenset[str]] = {
     "ro": frozenset(RO_TOOLS),
@@ -392,6 +413,151 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
         ),
         "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False},
     },
+    # --- v0.2.0 Orchestrator & Token-Efficient Helpers ---
+    "repo_map": {
+        "name": "repo_map",
+        "description": "Compact 1-call workspace overview (git branch/status/recent commits, file tree with sizes, and top-level symbols) to save Planner tokens.",
+        "inputSchema": _schema(
+            {
+                "path": {"type": "string", "description": "Subdirectory root (default '.')."},
+                "max_files": {"type": "integer", "minimum": 10, "maximum": 500},
+                "include_symbols": {"type": "boolean"},
+                "max_chars": {"type": "integer", "minimum": 1000, "maximum": 40000},
+                "agent": _AGENT_PARAM,
+            }
+        ),
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+    },
+    "write_binary": {
+        "name": "write_binary",
+        "description": "Decode base64 bytes and atomically write a binary file inside the workspace with optional SHA-256 verification.",
+        "inputSchema": _schema(
+            {
+                "path": {"type": "string"},
+                "content_base64": {"type": "string"},
+                "expected_sha256": {"type": "string"},
+                "overwrite": {"type": "boolean"},
+                "create_dirs": {"type": "boolean"},
+                "agent": _AGENT_PARAM,
+            },
+            required=["path", "content_base64"],
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False},
+    },
+    "export_artifact": {
+        "name": "export_artifact",
+        "description": "Export a workspace image natively as MCP image content, or any file as chunked base64 with SHA-256.",
+        "inputSchema": _schema(
+            {
+                "path": {"type": "string"},
+                "offset": {"type": "integer", "minimum": 0},
+                "max_bytes": {"type": "integer", "minimum": 1024, "maximum": 2097152},
+                "as_image": {"type": "boolean"},
+                "agent": _AGENT_PARAM,
+            },
+            required=["path"],
+        ),
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+    },
+    "run_python": {
+        "name": "run_python",
+        "description": "Execute inline or saved Python 3 code with exit code, timing, output capping, and automatic JSON stdout parsing.",
+        "inputSchema": _schema(
+            {
+                "code": {"type": "string"},
+                "cwd": {"type": "string"},
+                "save_as": {"type": "string"},
+                "args": {"type": "array", "items": {"type": "string"}},
+                "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 300},
+                "env": {"type": "object", "additionalProperties": {"type": "string"}},
+                "agent": _AGENT_PARAM,
+            },
+            required=["code"],
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False},
+    },
+    "plan_submit": {
+        "name": "plan_submit",
+        "description": "Submit a structured multi-step execution plan for Worker agents (dependency-aware parallel steps, file locks, verify commands, replan_if triggers).",
+        "inputSchema": _schema(
+            {
+                "goal": {"type": "string"},
+                "summary": {"type": "string"},
+                "steps": {
+                    "type": "array",
+                    "description": "Ordered step objects: [{id?, title, instructions, files?, verify_cmd?, depends_on?, review_after?, max_retries?}].",
+                    "items": {"type": "object"},
+                },
+                "replan_if": {"type": "array", "items": {"type": "string"}},
+                "max_retries": {"type": "integer", "minimum": 1, "maximum": 6},
+                "agent": _AGENT_PARAM,
+            },
+            required=["goal", "steps"],
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    },
+    "plan_review": {
+        "name": "plan_review",
+        "description": "Wait for Worker completion/escalation (optional `wait_seconds`) and return a compact review packet (step status, errors, hand-back report, trimmed git diff).",
+        "inputSchema": _schema(
+            {
+                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 25},
+                "max_diff_chars": {"type": "integer", "minimum": 0, "maximum": 32000},
+                "agent": _AGENT_PARAM,
+            }
+        ),
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+    },
+    "plan_decide": {
+        "name": "plan_decide",
+        "description": "Planner decision after review: `approve` (complete), `continue` (reset blocked / append steps), `revise` (replace remaining steps), or `cancel`.",
+        "inputSchema": _schema(
+            {
+                "decision": {"type": "string", "enum": list(VALID_DECISIONS)},
+                "note": {"type": "string"},
+                "steps": {"type": "array", "items": {"type": "object"}},
+                "reset_blocked": {"type": "boolean"},
+                "replace_all": {"type": "boolean"},
+                "replan_if": {"type": "array", "items": {"type": "string"}},
+                "agent": _AGENT_PARAM,
+            },
+            required=["decision"],
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    },
+    "worker_claim": {
+        "name": "worker_claim",
+        "description": "Claim the next ready, dependency-satisfied, non-conflicting step from the active Planner plan (supports `wait_seconds` long-polling).",
+        "inputSchema": _schema(
+            {
+                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 25},
+                "agent": _AGENT_PARAM,
+            }
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    },
+    "worker_step": {
+        "name": "worker_step",
+        "description": "Report step outcome to the Orchestrator: `complete` (done), `fail` (self-heal retry up to max_retries, then escalate), or `handback` (immediate Planner escalation).",
+        "inputSchema": _schema(
+            {
+                "action": {"type": "string", "enum": ["complete", "fail", "handback"]},
+                "step_id": {"type": "string"},
+                "summary": {"type": "string"},
+                "verify_output": {"type": "string"},
+                "files_touched": {"type": "array", "items": {"type": "string"}},
+                "error": {"type": "string"},
+                "reason": {"type": "string"},
+                "question": {"type": "string"},
+                "completed": {"type": "string"},
+                "blockers": {"type": "string"},
+                "release": {"type": "boolean"},
+                "agent": _AGENT_PARAM,
+            },
+            required=["action"],
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+    },
 }
 
 
@@ -407,6 +573,7 @@ class McpRuntime:
         board: MarkdownBoard,
         processes: ProcessManager,
         queue: OperatorQueue | None = None,
+        orchestrator: PlanOrchestrator | None = None,
         desktop: DesktopController | None = None,
         on_activity: Callable[[str, str, str, bool], None] | None = None,
     ) -> None:
@@ -416,6 +583,11 @@ class McpRuntime:
         self._board = board
         self._processes = processes
         self._queue = queue or OperatorQueue(config.state_dir / "queue.json")
+        self._orchestrator = orchestrator or PlanOrchestrator(
+            config.state_dir / "plan.json",
+            workspace,
+            require_approval=config.require_approval,
+        )
         self._desktop = desktop or DesktopController()
         self._on_activity = on_activity
         self._cursor_lock = threading.Lock()
@@ -423,20 +595,27 @@ class McpRuntime:
         self._board_rel = workspace.rel_path(board.path)
         self._todos = TodoStore(config.state_dir / "todos.json")
 
-    def _allowed_tools(self) -> frozenset[str]:
+    def _allowed_tools(self, actor: str | None = None) -> frozenset[str]:
         base = set(MODE_ALLOWED_TOOLS[self._config.mode])
         if self._config.computer_use:
             base.update(DESKTOP_RO_TOOLS)
             if self._config.mode == "full":
                 base.update(DESKTOP_FULL_TOOLS)
+        if actor:
+            role = self._orchestrator.get_role(actor)
+            if role == "planner" and not self._config.planner_edit:
+                base &= set(PLANNER_ALLOWED_TOOLS) | set(DESKTOP_RO_TOOLS)
+            elif role == "reviewer":
+                base &= set(REVIEWER_ALLOWED_TOOLS) | set(DESKTOP_RO_TOOLS)
         return frozenset(base)
 
-    def tool_definitions(self) -> list[dict[str, Any]]:
-        allowed = self._allowed_tools()
+    def tool_definitions(self, actor: str | None = None) -> list[dict[str, Any]]:
+        allowed = self._allowed_tools(actor=actor)
         order = RO_TOOLS + EDIT_TOOLS + FULL_TOOLS + DESKTOP_RO_TOOLS + DESKTOP_FULL_TOOLS
         return [TOOL_SPECS[name] for name in order if name in allowed]
 
-    def _build_instructions(self) -> str:
+    def _build_instructions(self, actor: str = "") -> str:
+        role = self._orchestrator.get_role(actor) if actor else "general"
         desktop_note = (
             "Desktop computer-use tools (`screen_capture`, `list_windows`, `desktop_action`) are ENABLED; "
             "always capture a screenshot first and use returned image pixel coordinates. "
@@ -448,13 +627,30 @@ class McpRuntime:
             if self._config.allow_sudo
             else ""
         )
+        role_note = ""
+        if role == "planner":
+            role_note = (
+                "ROLE=PLANNER (token-saving mode): Inspect efficiently with `repo_map`, `read_file`, `search_files`, and `plan_review`. "
+                "Delegate implementation via `plan_submit(goal=..., steps=[...], replan_if=[...])` so Workers edit and run tests; "
+                "use `plan_review(wait_seconds=20)` and `plan_decide(decision='approve'|'continue'|'revise'|'cancel')` to guide execution. "
+            )
+        elif role == "worker":
+            role_note = (
+                "ROLE=WORKER: Loop with `worker_claim(wait_seconds=20)` -> execute & verify the step -> "
+                "`worker_step(action='complete'|'fail'|'handback', ...)`. Self-heal up to max_retries before escalating; "
+                "hand back immediately if a `replan_if` trigger occurs or a design decision is needed. "
+            )
+        elif role == "reviewer":
+            role_note = "ROLE=REVIEWER (read-only): Inspect diffs and artifacts with `plan_review`, `repo_map`, `read_file`, and `agent_board`. "
+
         return (
             f"Connected to Anywhere ({__version__}) at workspace '{self._workspace.primary_root.name}' "
-            f"(permission mode: {self._config.mode}). "
+            f"(permission mode: {self._config.mode}, role: {role}). "
             f"Host OS: {platform.system()} | Default shell: {self._processes.default_shell_name} "
             f"| Available shells: {', '.join(self._processes.available_shells)} | Python: {sys.executable}. "
-            "Use read_file (supports text, images, audio, PDFs, Office docs, and archives), "
-            "write_file, edit_file, apply_patch, manage_file, glob_files, todo_list, web_fetch, and exec_command "
+            f"{role_note}"
+            "Use repo_map, read_file (supports text, images, audio, PDFs, Office docs, and archives), "
+            "write_file, write_binary, export_artifact, edit_file, apply_patch, manage_file, glob_files, todo_list, web_fetch, run_python, and exec_command "
             "(with optional `shell` like 'powershell', 'pwsh', 'bash', 'zsh', 'wsl', or 'cmd') "
             "to explore, plan, write, edit, delete, and run code. "
             f"{desktop_note}{sudo_note}"
@@ -462,7 +658,7 @@ class McpRuntime:
             f"Use `agent_board` (stored at `{self._board_rel}`) and `workspace_changes` to coordinate with other AIs working on the same workspace. "
             "If a tool response contains [LIVE OPERATOR STEER], apply the human's steering instruction immediately before continuing. "
             "If [OPERATOR QUEUE] shows pending follow-up tasks, call operator_queue(action='next') to claim the next task and operator_queue(action='ack', id=...) when finished. "
-            "Pass your consistent `agent` name (e.g. 'gemini-1') on calls so edits and live updates stay cleanly attributed."
+            "Pass your consistent `agent` name (e.g. 'planner-1', 'worker-1') on calls so roles, file locks, and live updates stay cleanly attributed."
         )
 
     def handle_jsonrpc(self, payload: Any, *, auth_actor: str) -> tuple[int, dict[str, Any] | None]:
@@ -507,7 +703,7 @@ class McpRuntime:
                     "protocolVersion": proto,
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "anywhere", "version": __version__},
-                    "instructions": self._build_instructions(),
+                    "instructions": self._build_instructions(auth_actor),
                 },
             }
 
@@ -518,7 +714,7 @@ class McpRuntime:
             return 200, {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {"tools": self.tool_definitions()},
+                "result": {"tools": self.tool_definitions(actor=auth_actor)},
             }
 
         if method != "tools/call":
@@ -546,13 +742,23 @@ class McpRuntime:
                 "error": {"code": -32602, "message": f"Unknown tool: {tool_name}"},
             }
 
-        allowed = self._allowed_tools()
+        raw_agent = args.get("agent")
+        actor = raw_agent.strip() if isinstance(raw_agent, str) and raw_agent.strip() else auth_actor
+        actor_role = self._orchestrator.get_role(actor)
+        allowed = self._allowed_tools(actor=actor)
         if tool_name not in allowed:
-            msg = (
-                f"Tool '{tool_name}' requires --computer-use (or `/desktop on`)."
-                if tool_name in DESKTOP_RO_TOOLS + DESKTOP_FULL_TOOLS and not self._config.computer_use
-                else f"Tool '{tool_name}' is disabled in '{self._config.mode}' mode."
-            )
+            mode_allowed = self._allowed_tools(actor=None)
+            if tool_name in mode_allowed and actor_role == "planner" and not self._config.planner_edit:
+                msg = (
+                    f"Tool '{tool_name}' is restricted for role='planner' to save Planner quota. "
+                    "Delegate edits/commands via `plan_submit` / `plan_decide` (or operator can run `/planner-edit on`)."
+                )
+            elif tool_name in mode_allowed and actor_role == "reviewer":
+                msg = f"Tool '{tool_name}' is disabled for read-only role='reviewer'."
+            elif tool_name in DESKTOP_RO_TOOLS + DESKTOP_FULL_TOOLS and not self._config.computer_use:
+                msg = f"Tool '{tool_name}' requires --computer-use (or `/desktop on`)."
+            else:
+                msg = f"Tool '{tool_name}' is disabled in '{self._config.mode}' mode."
             return 200, {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -562,8 +768,6 @@ class McpRuntime:
                 },
             }
 
-        raw_agent = args.get("agent")
-        actor = raw_agent.strip() if isinstance(raw_agent, str) and raw_agent.strip() else auth_actor
         self._board.touch_agent(actor, tool_name)
 
         is_error = False
@@ -584,6 +788,10 @@ class McpRuntime:
         footer = self._collect_live_updates(actor=actor, current_tool=tool_name)
         if footer:
             text = f"{text}\n\n{footer}"
+
+        orch_footer = self._collect_orchestrator_sync(actor=actor, actor_role=actor_role, current_tool=tool_name)
+        if orch_footer:
+            text = f"{text}\n\n{orch_footer}"
 
         steer_banner, queue_footer = self._collect_operator_signals(
             actor=actor, current_tool=tool_name
@@ -717,6 +925,28 @@ class McpRuntime:
 
         return steer_banner, queue_footer
 
+    def _collect_orchestrator_sync(self, *, actor: str, actor_role: str, current_tool: str) -> str:
+        if current_tool in {"plan_review", "plan_submit", "plan_decide", "worker_claim", "worker_step"}:
+            return ""
+        phase = self._orchestrator.phase
+        if actor_role == "planner" and phase == "needs_review":
+            return "---\n[Orchestrator: plan is NEEDS_REVIEW — call `plan_review()` to inspect summary & diff.]"
+        if actor_role == "worker" and phase == "executing":
+            ready = self._orchestrator.ready_step_count(actor)
+            if ready > 0:
+                return f"---\n[Orchestrator: {ready} ready plan step(s) — call `worker_claim()` to pick up work.]"
+        return ""
+
+    def _check_mutation_lock(self, raw_path: str, actor: str) -> None:
+        if not raw_path:
+            return
+        try:
+            target = self._workspace.resolve(raw_path, must_exist=False, allow_dir=True)
+            rel = self._workspace.rel_path(target)
+        except Exception:
+            return
+        self._orchestrator.check_file_lock(rel, actor)
+
     def _dispatch_tool(self, name: str, args: dict[str, Any], actor: str) -> str | dict[str, Any]:
         if name == "read_file":
             return read_file(
@@ -750,6 +980,7 @@ class McpRuntime:
             )["text"]
 
         if name == "write_file":
+            self._check_mutation_lock(str(args["path"]), actor)
             return write_file(
                 self._workspace,
                 self._watcher,
@@ -763,6 +994,7 @@ class McpRuntime:
             )["text"]
 
         if name == "edit_file":
+            self._check_mutation_lock(str(args["path"]), actor)
             return edit_file(
                 self._workspace,
                 self._watcher,
@@ -777,6 +1009,9 @@ class McpRuntime:
             )["text"]
 
         if name == "manage_file":
+            self._check_mutation_lock(str(args["path"]), actor)
+            if args.get("destination") is not None:
+                self._check_mutation_lock(str(args["destination"]), actor)
             return manage_file(
                 self._workspace,
                 self._watcher,
@@ -898,12 +1133,139 @@ class McpRuntime:
             )["text"]
 
         if name == "apply_patch":
+            for m in _PATCH_PATH_RE.finditer(str(args["patch_text"])):
+                self._check_mutation_lock(m.group(1), actor)
             return apply_patch(
                 self._workspace,
                 self._watcher,
                 patch_text=str(args["patch_text"]),
                 actor=actor,
             )["text"]
+
+        if name == "repo_map":
+            return repo_map(
+                self._workspace,
+                path=str(args.get("path", ".")),
+                max_files=int(args.get("max_files", 120)),
+                include_symbols=bool(args.get("include_symbols", True)),
+                max_chars=int(args.get("max_chars", 12000)),
+            )["text"]
+
+        if name == "write_binary":
+            self._check_mutation_lock(str(args["path"]), actor)
+            return write_binary(
+                self._workspace,
+                self._watcher,
+                path=str(args["path"]),
+                content_base64=str(args["content_base64"]),
+                actor=actor,
+                expected_sha256=(
+                    str(args["expected_sha256"]) if args.get("expected_sha256") is not None else None
+                ),
+                overwrite=bool(args.get("overwrite", True)),
+                create_dirs=bool(args.get("create_dirs", True)),
+            )["text"]
+
+        if name == "export_artifact":
+            return export_artifact(
+                self._workspace,
+                path=str(args["path"]),
+                offset=int(args.get("offset", 0)),
+                max_bytes=int(args.get("max_bytes", 196608)),
+                as_image=bool(args.get("as_image", True)),
+            )
+
+        if name == "run_python":
+            if args.get("save_as"):
+                self._check_mutation_lock(str(args["save_as"]), actor)
+            return run_python(
+                self._workspace,
+                self._watcher,
+                code=str(args["code"]),
+                actor=actor,
+                cwd=str(args["cwd"]) if args.get("cwd") is not None else None,
+                save_as=str(args["save_as"]) if args.get("save_as") is not None else None,
+                args=[str(a) for a in args["args"]] if isinstance(args.get("args"), list) else None,
+                timeout_seconds=float(args.get("timeout_seconds", 60.0)),
+                env=args.get("env") if isinstance(args.get("env"), dict) else None,
+            )["text"]
+
+        if name == "plan_submit":
+            raw_steps = args.get("steps")
+            if not isinstance(raw_steps, list):
+                raise ValueError("'steps' must be a list of step objects.")
+            plan = self._orchestrator.submit_plan(
+                goal=str(args["goal"]),
+                summary=str(args.get("summary") or ""),
+                steps=raw_steps,
+                replan_if=args.get("replan_if") if isinstance(args.get("replan_if"), list) else None,
+                max_retries=int(args.get("max_retries", 2)),
+                actor=actor,
+            )
+            return (
+                f"Submitted Plan #{plan['id']} ({len(plan['steps'])} step(s), phase={plan['phase']}): {plan['goal']}.\n"
+                + (
+                    "Waiting for human `/approve` before Workers can start."
+                    if plan["phase"] == "awaiting_approval"
+                    else "Workers can now claim ready steps via `worker_claim()`. Call `plan_review(wait_seconds=20)` when ready to inspect progress."
+                )
+            )
+
+        if name == "plan_review":
+            wait_seconds = float(args.get("wait_seconds", 0.0))
+            if wait_seconds > 0:
+                self._orchestrator.wait_for_review(wait_seconds=wait_seconds)
+            return self._orchestrator.build_review_packet(
+                self._workspace,
+                max_diff_chars=int(args.get("max_diff_chars", 8000)),
+            )
+
+        if name == "plan_decide":
+            plan = self._orchestrator.decide_plan(
+                decision=str(args["decision"]),
+                actor=actor,
+                note=str(args.get("note") or ""),
+                steps=args.get("steps") if isinstance(args.get("steps"), list) else None,
+                reset_blocked=bool(args.get("reset_blocked", True)),
+                replace_all=bool(args.get("replace_all", False)),
+                replan_if=args.get("replan_if") if isinstance(args.get("replan_if"), list) else None,
+            )
+            return f"Plan #{plan['id']} decision `{args['decision']}` applied -> phase={plan['phase']}."
+
+        if name == "worker_claim":
+            claimed = self._orchestrator.claim_step(actor, wait_seconds=float(args.get("wait_seconds", 0.0)))
+            if claimed is None:
+                return f"[worker_claim | no ready step available | phase={self._orchestrator.phase}]"
+            st = claimed["step"]
+            files_txt = ", ".join(st.get("files") or []) or "(unspecified)"
+            replan_txt = "; ".join(claimed.get("replan_if") or []) or "none"
+            return (
+                f"[worker_claim | plan=#{claimed['plan_id']} | step=#{st['id']} | retries_left={claimed['remaining_retries']}]\n"
+                f"Goal         : {claimed['goal']}\n"
+                f"Title        : {st['title']}\n"
+                f"Instructions : {st['instructions']}\n"
+                f"Files (lock) : {files_txt}\n"
+                f"Verify cmd   : {st.get('verify_cmd') or '(run relevant verification)'}\n"
+                f"Re-plan if   : {replan_txt}\n"
+                f"Report with `worker_step(action='complete'|'fail'|'handback', step_id='{st['id']}', ...)`."
+            )
+
+        if name == "worker_step":
+            res = self._orchestrator.report_step(
+                worker=actor,
+                action=str(args["action"]),
+                step_id=str(args["step_id"]) if args.get("step_id") is not None else None,
+                summary=str(args.get("summary") or ""),
+                error=str(args.get("error") or ""),
+                verify_output=str(args.get("verify_output") or ""),
+                files_touched=args.get("files_touched") if isinstance(args.get("files_touched"), list) else None,
+                reason=str(args.get("reason") or ""),
+                question=str(args.get("question") or ""),
+                completed=str(args.get("completed") or ""),
+                blockers=str(args.get("blockers") or ""),
+                release=bool(args.get("release", False)),
+            )
+            return json.dumps(res, indent=2)
 
         if name == "todo_list":
             action = str(args.get("action", "read"))

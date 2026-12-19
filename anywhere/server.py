@@ -21,11 +21,10 @@ from .config import VALID_MODES, Config
 from .control import ADMIN_HEADER, LOOPBACK_IPS, PROXY_HEADERS
 from .mcp import McpRuntime
 from .oauth import (
-    GOOGLE_CALLBACK_HOSTS,
+    AI_CALLBACK_HOSTS,
     SUPPORTED_AUTH_METHODS,
     OAuthError,
     OAuthStore,
-    is_valid_google_callback,
 )
 
 MAX_OAUTH_BODY_BYTES = 16384
@@ -48,13 +47,15 @@ AUTH_METADATA_PATHS = (
     "/.well-known/oauth-authorization-server/mcp",
     "/.well-known/openid-configuration",
 )
-CSP_HEADER = (
-    "default-src 'none'; "
-    "style-src 'unsafe-inline'; "
-    "form-action 'self' "
-    + " ".join(f"https://{h}" for h in sorted(GOOGLE_CALLBACK_HOSTS))
-    + "; base-uri 'none'; frame-ancestors 'none'"
-)
+def _csp_header(extra_hosts: tuple[str, ...] = ()) -> str:
+    hosts = sorted(AI_CALLBACK_HOSTS | frozenset(h.strip().lower() for h in extra_hosts if h.strip()))
+    return (
+        "default-src 'none'; "
+        "style-src 'unsafe-inline'; "
+        "form-action 'self' "
+        + " ".join(f"https://{h}" for h in hosts)
+        + "; base-uri 'none'; frame-ancestors 'none'"
+    )
 
 
 def _parse_single_values(raw: str) -> dict[str, str]:
@@ -191,8 +192,10 @@ class _RequestHandler(BaseHTTPRequestHandler):
     def _send_html(
         self, status: int, markup: str, headers: dict[str, str] | None = None
     ) -> None:
+        ctrl = getattr(self.server, "controller", None)
+        extra_hosts = ctrl.config.extra_redirect_hosts if ctrl is not None else ()
         merged = {
-            "Content-Security-Policy": CSP_HEADER,
+            "Content-Security-Policy": _csp_header(extra_hosts),
             "X-Frame-Options": "DENY",
             "Referrer-Policy": "same-origin",
         }
@@ -490,6 +493,31 @@ class _RequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if method == "GET" and path == "/_admin/plan":
+            orch = ctrl.runtime._orchestrator
+            packet = orch.build_review_packet(ctrl.runtime._workspace)
+            self._send_json(
+                200,
+                {
+                    "plan": orch.get_plan(),
+                    "roles": orch.list_roles(),
+                    "packet": packet,
+                    "planner_edit": bool(ctrl.config.planner_edit),
+                },
+            )
+            return
+
+        if method == "GET" and path == "/_admin/roles":
+            orch = ctrl.runtime._orchestrator
+            self._send_json(200, orch.list_roles())
+            return
+
+        if method == "GET" and path == "/_admin/tools":
+            q = parse_qs(query, keep_blank_values=False)
+            actor = (q.get("actor") or ["worker-1"])[0].strip() or "worker-1"
+            self._send_json(200, {"actor": actor, "tools": ctrl.runtime.tool_definitions(actor=actor)})
+            return
+
         if method == "POST" and path in {
             "/_admin/pair",
             "/_admin/mode",
@@ -499,6 +527,12 @@ class _RequestHandler(BaseHTTPRequestHandler):
             "/_admin/steer",
             "/_admin/queue",
             "/_admin/queue/cancel",
+            "/_admin/plan/approve",
+            "/_admin/plan/claim",
+            "/_admin/plan/step",
+            "/_admin/roles",
+            "/_admin/planner-edit",
+            "/_admin/tool",
         }:
             try:
                 body = self._read_json_dict()
@@ -605,6 +639,101 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"item": item.to_dict()})
                 return
 
+            if path == "/_admin/plan/approve":
+                orch = ctrl.runtime._orchestrator
+                try:
+                    plan = orch.approve_plan(by=str(body.get("by") or "human"))
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                self._send_json(200, {"plan": plan})
+                return
+
+            if path == "/_admin/plan/claim":
+                worker = str(body.get("worker") or "worker-1").strip() or "worker-1"
+                wait_seconds = float(body.get("wait_seconds", 0.0))
+                claimed = ctrl.runtime._orchestrator.claim_step(worker, wait_seconds=wait_seconds)
+                self._send_json(
+                    200,
+                    {
+                        "claimed": claimed,
+                        "phase": ctrl.runtime._orchestrator.phase,
+                        "workspace": str(ctrl.runtime._workspace.primary_root),
+                    },
+                )
+                return
+
+            if path == "/_admin/plan/step":
+                worker = str(body.get("worker") or "worker-1").strip() or "worker-1"
+                action = str(body.get("action") or "").strip().lower()
+                try:
+                    res = ctrl.runtime._orchestrator.report_step(
+                        worker=worker,
+                        action=action,
+                        step_id=str(body["step_id"]) if body.get("step_id") is not None else None,
+                        summary=str(body.get("summary") or ""),
+                        error=str(body.get("error") or ""),
+                        verify_output=str(body.get("verify_output") or ""),
+                        files_touched=body.get("files_touched") if isinstance(body.get("files_touched"), list) else None,
+                        reason=str(body.get("reason") or ""),
+                        question=str(body.get("question") or ""),
+                        completed=str(body.get("completed") or ""),
+                        blockers=str(body.get("blockers") or ""),
+                        release=bool(body.get("release", False)),
+                    )
+                except (ValueError, KeyError, PermissionError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                self._send_json(200, res)
+                return
+
+            if path == "/_admin/roles":
+                target = str(body.get("agent") or "").strip()
+                role = str(body.get("role") or "").strip().lower()
+                note = str(body.get("note") or "").strip()
+                if not target or not role:
+                    self._send_json(400, {"error": "'agent' and 'role' are required."})
+                    return
+                try:
+                    info = ctrl.runtime._orchestrator.set_role(target, role, by="human", note=note)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                self._send_json(200, info)
+                return
+
+            if path == "/_admin/planner-edit":
+                if "enabled" not in body or not isinstance(body.get("enabled"), bool):
+                    self._send_json(400, {"error": "'enabled' boolean is required."})
+                    return
+                ctrl.config.planner_edit = bool(body["enabled"])
+                self._send_json(200, {"planner_edit": ctrl.config.planner_edit})
+                return
+
+            if path == "/_admin/tool":
+                actor = str(body.get("actor") or "worker-1").strip() or "worker-1"
+                tool_name = str(body.get("name") or "").strip()
+                arguments = body.get("arguments")
+                if not tool_name:
+                    self._send_json(400, {"error": "'name' is required."})
+                    return
+                if arguments is None:
+                    arguments = {}
+                if not isinstance(arguments, dict):
+                    self._send_json(400, {"error": "'arguments' must be an object."})
+                    return
+                status, rpc_resp = ctrl.runtime.handle_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": tool_name, "arguments": arguments},
+                    },
+                    auth_actor=actor,
+                )
+                self._send_json(status, rpc_resp or {})
+                return
+
         self._send_json(404, {"error": "not_found"})
 
     def _render_approval_page(
@@ -632,15 +761,15 @@ class _RequestHandler(BaseHTTPRequestHandler):
         )
         return (
             "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
-            "<title>Pair Anywhere with Gemini</title>"
+            "<title>Pair Anywhere with an AI Client</title>"
             "<style>body{font-family:system-ui,sans-serif;max-width:520px;margin:48px auto;padding:0 16px;line-height:1.5;color:#111}"
             "code{background:#f3f4f6;padding:2px 6px;border-radius:4px}"
             "input[type=password]{font-size:16px;padding:8px 10px;width:220px;letter-spacing:1px}"
             "button{font-size:15px;padding:9px 16px;background:#111;color:#fff;border:0;border-radius:6px;cursor:pointer}</style>"
             "</head><body>"
-            "<h1>Connect Gemini to Anywhere</h1>"
+            "<h1>Connect AI Client to Anywhere</h1>"
             f"<p>Workspace: <strong>{ws_name}</strong> &middot; Mode: <code>{mode_name}</code></p>"
-            "<p>Approving grants Gemini access to workspace tools enabled in this mode.</p>"
+            "<p>Approving grants your AI client (ChatGPT, Gemini, Claude, etc.) access to workspace tools enabled in this mode.</p>"
             f"{alert}"
             "<p>Enter the pairing code displayed in your <code>anywhere</code> CLI:</p>"
             f"<form method='post' action='/authorize'>{hidden}"
@@ -685,6 +814,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
                     "code_challenge_methods_supported": ["S256"],
                     "token_endpoint_auth_methods_supported": list(SUPPORTED_AUTH_METHODS),
                     "scopes_supported": ["mcp"],
+                    "authorization_response_iss_parameter_supported": True,
                 },
             )
             return
@@ -729,7 +859,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
             resource = params.get("resource") or oauth.resource
             if (
                 params.get("response_type") != "code"
-                or not is_valid_google_callback(params.get("redirect_uri", ""))
+                or not oauth.accepts_redirect(params.get("redirect_uri", ""))
                 or params.get("code_challenge_method") != "S256"
                 or resource != oauth.resource
             ):
@@ -755,7 +885,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
             if (
                 not oauth.verify_confirmation(params.get("confirmation", ""), params, AUTH_FIELDS)
                 or params.get("response_type") != "code"
-                or not is_valid_google_callback(params.get("redirect_uri", ""))
+                or not oauth.accepts_redirect(params.get("redirect_uri", ""))
             ):
                 raise OAuthError("invalid authorization submission")
 
@@ -777,15 +907,18 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 raise
 
             sep = "&" if "?" in params["redirect_uri"] else "?"
-            redirect_target = f"{params['redirect_uri']}{sep}{urlencode({'code': code, 'state': params.get('state', '')})}"
+            redirect_target = (
+                f"{params['redirect_uri']}{sep}"
+                f"{urlencode({'code': code, 'state': params.get('state', ''), 'iss': oauth.issuer})}"
+            )
             approved_html = (
                 "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
                 "<title>Anywhere Approved</title>"
                 "<style>body{font-family:system-ui,sans-serif;max-width:520px;margin:48px auto;padding:0 16px;line-height:1.5}</style>"
                 "</head><body>"
                 "<h1>Anywhere approval accepted</h1>"
-                "<p>Return to Gemini to finish connecting. Do not submit the pairing code again.</p>"
-                f"<p><a id='continue' href='{html.escape(redirect_target, quote=True)}' rel='noreferrer'>Continue to Gemini</a></p>"
+                "<p>Return to your AI client to finish connecting. Do not submit the pairing code again.</p>"
+                f"<p><a id='continue' href='{html.escape(redirect_target, quote=True)}' rel='noreferrer'>Continue to AI Client</a></p>"
                 "</body></html>"
             )
             self._notify_http(ctrl, method, path, 200, "code_issued")

@@ -28,6 +28,28 @@ def default_state_dir(primary_root: Path, env: dict[str, str] | None = None) -> 
     return Path.home() / ".anywhere" / digest
 
 
+def default_oauth_path(
+    issuer: str,
+    *,
+    state_dir: Path,
+    isolate: bool = False,
+    home_dir: Path | None = None,
+) -> Path:
+    """Return the OAuth store path, shared per HTTPS issuer across repos unless isolated."""
+    if isolate:
+        return Path(state_dir).expanduser().resolve() / "oauth.json"
+    norm_issuer = (issuer or "").strip().rstrip("/")
+    digest = hashlib.sha256(norm_issuer.encode("utf-8")).hexdigest()[:16]
+    base_home = Path(home_dir).expanduser().resolve() if home_dir is not None else Path.home()
+    return base_home / ".anywhere" / "oauth" / f"{digest}.json"
+
+
+def _parse_host_tuple(raw: str | None) -> tuple[str, ...]:
+    if not raw or not raw.strip():
+        return ()
+    return tuple(h.strip().lower() for h in raw.split(",") if h.strip())
+
+
 def _parse_bool(raw: str | None, default: bool = False) -> bool:
     if raw is None or not raw.strip():
         return default
@@ -62,6 +84,10 @@ class Config:
     computer_use: bool = False
     allow_sudo: bool = False
     allow_insecure_local: bool = False
+    isolate_oauth: bool = False
+    extra_redirect_hosts: tuple[str, ...] = ()
+    planner_edit: bool = False
+    require_approval: bool = False
 
     def __post_init__(self) -> None:
         if not self.roots:
@@ -114,6 +140,11 @@ class Config:
         shell_raw = (source.get("ANYWHERE_SHELL") or "auto").strip().lower()
         computer_use = _parse_bool(source.get("ANYWHERE_COMPUTER_USE"), False)
         allow_sudo = _parse_bool(source.get("ANYWHERE_ALLOW_SUDO"), False)
+        explicit_state = bool(source.get("ANYWHERE_STATE_DIR", "").strip())
+        isolate_oauth = _parse_bool(source.get("ANYWHERE_ISOLATE_OAUTH"), False) or explicit_state
+        extra_redirect_hosts = _parse_host_tuple(source.get("ANYWHERE_REDIRECT_HOSTS"))
+        planner_edit = _parse_bool(source.get("ANYWHERE_PLANNER_EDIT"), False)
+        require_approval = _parse_bool(source.get("ANYWHERE_REQUIRE_APPROVAL"), False)
         state_dir = default_state_dir(roots[0], env=source)
         return cls(
             roots=roots,
@@ -133,4 +164,8 @@ class Config:
             computer_use=computer_use,
             allow_sudo=allow_sudo,
             allow_insecure_local=allow_insecure,
+            isolate_oauth=isolate_oauth,
+            extra_redirect_hosts=extra_redirect_hosts,
+            planner_edit=planner_edit,
+            require_approval=require_approval,
         )

@@ -24,16 +24,19 @@ from .config import (
     Config,
     PermissionMode,
     ShellKind,
+    default_oauth_path,
     default_state_dir,
 )
 from .control import ControlError, admin_request, remove_runtime_info, write_runtime_info
 from .mcp import McpRuntime
-from .oauth import OAuthStore
+from .oauth import OAuthStore, migrate_legacy_oauth_store
+from .orchestrator import VALID_ROLES, PlanOrchestrator
 from .queue import OperatorQueue, QueueItem
 from .server import AnywhereServer
 from .tools.shell import ProcessManager, validate_sudo_password
 from .tunnel import TunnelError, TunnelHandle, start_tunnel
 from .watcher import ChangeEvent, WorkspaceWatcher, format_relative_age
+from .worker_runner import run_worker_loop
 from .workspace import Workspace
 
 _USE_COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
@@ -128,7 +131,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--url", default=None, help="Public HTTPS origin (e.g. https://vm.example.com) when behind reverse proxy/Tailscale.")
     parser.add_argument("--bearer", default=None, help="Optional static Bearer token for non-OAuth MCP clients.")
     parser.add_argument("--board-file", default=None, help="Shared Markdown board filename in workspace root (default: .anywhere-board.md).")
-    parser.add_argument("--state-dir", default=None, help="OAuth state directory outside workspace (default: ~/.anywhere/<hash>).")
+    parser.add_argument("--state-dir", default=None, help="State directory outside workspace (default: ~/.anywhere/<hash>).")
+    parser.add_argument("--isolate-oauth", action="store_true", help="Keep paired OAuth tokens strictly per-workspace instead of sharing per HTTPS URL.")
+    parser.add_argument("--allow-redirect-host", action="append", default=[], help="Extra allowed HTTPS OAuth callback host (repeatable).")
+    parser.add_argument("--planner-edit", action="store_true", help="Allow role='planner' agents to edit files and run commands directly.")
+    parser.add_argument("--require-approval", action="store_true", help="Require human `/approve` before Workers execute newly submitted plans.")
     parser.add_argument("--headless", action="store_true", help="Run non-interactively (ideal for Docker/systemd).")
     parser.add_argument(
         "--computer-use",
@@ -177,6 +184,13 @@ def parse_config(argv: Sequence[str] | None = None) -> tuple[argparse.Namespace,
         if args.state_dir
         else (default_state_dir(roots[0]) if args.paths else base.state_dir)
     )
+    isolate_oauth = bool(args.isolate_oauth or args.state_dir or base.isolate_oauth)
+    extra_hosts = tuple(
+        list(base.extra_redirect_hosts)
+        + [h.strip().lower() for h in args.allow_redirect_host if h and h.strip()]
+    )
+    planner_edit = bool(args.planner_edit or base.planner_edit)
+    require_approval = bool(args.require_approval or base.require_approval)
 
     cfg = Config(
         roots=roots,
@@ -196,6 +210,10 @@ def parse_config(argv: Sequence[str] | None = None) -> tuple[argparse.Namespace,
         computer_use=computer_use,
         allow_sudo=allow_sudo,
         allow_insecure_local=allow_insecure,
+        isolate_oauth=isolate_oauth,
+        extra_redirect_hosts=extra_hosts,
+        planner_edit=planner_edit,
+        require_approval=require_approval,
     )
     return args, cfg
 
@@ -243,9 +261,9 @@ def _print_banner(
     elif cfg.bearer_token:
         print("  Auth      : Static Bearer token enabled (--bearer)")
     if not cfg.headless:
-        print(_c("90", "  Commands  : /steer <msg> | /queue <msg> | /pair | /mode ro|edit|full | /clients | /say <msg> | /quit"))
+        print(_c("90", "  Commands  : /planner | /worker | /plan | /approve | /steer | /queue | /pair | /lock | /mode | /quit"))
     else:
-        print(_c("90", "  Control   : anywhere ctl status | steer <msg> | queue <msg> | pair [label] | mode ro|edit|full | say <msg>"))
+        print(_c("90", "  Control   : anywhere ctl status | plan | approve | roles | steer | queue | pair | mode | say"))
     print("", flush=True)
 
 
@@ -320,6 +338,7 @@ def _handle_slash_command(
     watcher: WorkspaceWatcher,
     board: MarkdownBoard,
     queue: OperatorQueue,
+    orchestrator: PlanOrchestrator | None = None,
     processes: ProcessManager | None = None,
     server: AnywhereServer | None = None,
 ) -> bool:
@@ -392,6 +411,13 @@ def _handle_slash_command(
     if cmd == "/help":
         print(
             "Slash commands:\n"
+            "  /planner <agent>       Designate an agent as read-only Planner (token-saving mode)\n"
+            "  /worker <agent>        Designate an agent as executing Worker\n"
+            "  /role <agent> <role>   Assign role (planner|worker|reviewer|general)\n"
+            "  /roles                 List agent roles\n"
+            "  /plan                  Show current Orchestrator plan & review summary\n"
+            "  /approve               Approve a plan waiting in awaiting_approval\n"
+            "  /planner-edit [on|off] Allow/restrict Planner direct file edits & shell commands\n"
             "  /steer [@agent] <msg>  Inject urgent live steering into AI's next tool result\n"
             "  /queue [@agent] <msg>  Queue a follow-up task for AI to pull when ready\n"
             "  /queue [list|all|cancel <id>|clear]  Inspect or cancel queued inputs\n"
@@ -409,6 +435,85 @@ def _handle_slash_command(
             "  /status                Print current runtime summary\n"
             "  /quit                  Stop Anywhere cleanly"
         )
+        return True
+
+    if cmd == "/planner":
+        if orchestrator is None:
+            print("Orchestrator unavailable.")
+            return True
+        if not args:
+            print("Usage: /planner <agent>")
+            return True
+        info = orchestrator.set_role(args[0], "planner", by="human")
+        print(_c("32", f"Role set: `{info['agent']}` -> planner (read-only + plan/review; /planner-edit on to override)"))
+        return True
+
+    if cmd == "/worker":
+        if orchestrator is None:
+            print("Orchestrator unavailable.")
+            return True
+        if not args:
+            print("Usage: /worker <agent>")
+            return True
+        info = orchestrator.set_role(args[0], "worker", by="human")
+        print(_c("32", f"Role set: `{info['agent']}` -> worker"))
+        return True
+
+    if cmd == "/role":
+        if orchestrator is None:
+            print("Orchestrator unavailable.")
+            return True
+        if len(args) < 2:
+            print(f"Usage: /role <agent> <{'|'.join(VALID_ROLES)}> [note]")
+            return True
+        try:
+            info = orchestrator.set_role(args[0], args[1], by="human", note=" ".join(args[2:]))
+            print(_c("32", f"Assigned role `{info['role']}` to `{info['agent']}`."))
+        except ValueError as exc:
+            print(_c("31", str(exc)))
+        return True
+
+    if cmd == "/roles":
+        if orchestrator is None:
+            print("Orchestrator unavailable.")
+            return True
+        known = [a["agent"] for a in board.list_agents()]
+        snap = orchestrator.list_roles(known_agents=known)
+        if not snap["agents"]:
+            print("No agent roles assigned yet (default: general).")
+            return True
+        for ag in snap["agents"]:
+            print(f"  - {ag['agent']}: {ag['role']} (by {ag['assigned_by']})")
+        return True
+
+    if cmd == "/plan":
+        if orchestrator is None:
+            print("Orchestrator unavailable.")
+            return True
+        print(orchestrator.build_review_packet(watcher._workspace, max_diff_chars=2500))
+        return True
+
+    if cmd == "/approve":
+        if orchestrator is None:
+            print("Orchestrator unavailable.")
+            return True
+        try:
+            plan = orchestrator.approve_plan(by="human")
+            print(_c("32", f"Approved Plan #{plan['id']} -> executing."))
+        except ValueError as exc:
+            print(_c("33", str(exc)))
+        return True
+
+    if cmd == "/planner-edit":
+        if not args:
+            print(f"planner_edit is currently {'on' if cfg.planner_edit else 'off'}. Usage: /planner-edit on|off")
+            return True
+        choice = args[0].lower()
+        if choice not in {"on", "off"}:
+            print("Usage: /planner-edit on|off")
+            return True
+        cfg.planner_edit = choice == "on"
+        print(_c("32" if cfg.planner_edit else "33", f"planner_edit: {'ENABLED' if cfg.planner_edit else 'DISABLED (Planner read-only)'}"))
         return True
 
     if cmd == "/mode":
@@ -614,6 +719,15 @@ def _build_ctl_parser() -> argparse.ArgumentParser:
     p_queue.add_argument("--cancel", type=int, default=None, help="Cancel item by ID.")
     p_queue.add_argument("--clear", action="store_true", help="Cancel all pending items.")
     p_queue.add_argument("message", nargs="*", help="Task text to queue (omit to list).")
+
+    sub.add_parser("plan", parents=[common_sub], help="Show active Orchestrator plan and compact review packet.")
+    sub.add_parser("approve", parents=[common_sub], help="Approve a plan awaiting human approval.")
+    sub.add_parser("roles", parents=[common_sub], help="List assigned agent roles.")
+
+    p_role = sub.add_parser("role", parents=[common_sub], help="Assign a role to an agent.")
+    p_role.add_argument("agent", help="Agent name (e.g. planner-1, worker-1).")
+    p_role.add_argument("role", choices=VALID_ROLES, help="Role: planner | worker | reviewer | general.")
+    p_role.add_argument("note", nargs="*", default=[], help="Optional scope note.")
 
     return ctl_parser
 
@@ -844,6 +958,48 @@ def _main_ctl(argv: Sequence[str]) -> int:
                         )
             return 0
 
+        if cmd == "plan":
+            data = admin_request(state_dir, "GET", "/_admin/plan")
+            if as_json:
+                print(json.dumps(data, indent=2))
+            else:
+                print(data.get("packet", "No active plan."))
+            return 0
+
+        if cmd == "approve":
+            data = admin_request(state_dir, "POST", "/_admin/plan/approve", {"by": "human"})
+            if as_json:
+                print(json.dumps(data, indent=2))
+            else:
+                print(f"Approved Plan #{data['plan']['id']} -> {data['plan']['phase']}.")
+            return 0
+
+        if cmd == "roles":
+            data = admin_request(state_dir, "GET", "/_admin/roles")
+            if as_json:
+                print(json.dumps(data, indent=2))
+            else:
+                agents = data.get("agents", [])
+                if not agents:
+                    print("No agent roles assigned.")
+                else:
+                    for ag in agents:
+                        print(f"  - {ag['agent']}: {ag['role']} (by {ag['assigned_by']})")
+            return 0
+
+        if cmd == "role":
+            data = admin_request(
+                state_dir,
+                "POST",
+                "/_admin/roles",
+                {"agent": args.agent, "role": args.role, "note": " ".join(args.note)},
+            )
+            if as_json:
+                print(json.dumps(data, indent=2))
+            else:
+                print(f"Assigned role `{data['role']}` to `{data['agent']}`.")
+            return 0
+
     except ControlError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
@@ -851,11 +1007,49 @@ def _main_ctl(argv: Sequence[str]) -> int:
     return 0
 
 
+def _main_worker(argv: Sequence[str]) -> int:
+    wp = argparse.ArgumentParser(
+        prog="anywhere worker",
+        description="Hybrid local Worker loop: execute Planner steps via an external CLI (--cmd) or OpenAI-compatible HTTP API (--model).",
+    )
+    wp.add_argument("--name", default="worker-1", help="Worker agent label (default: worker-1).")
+    wp.add_argument("--state-dir", default=None, help="State directory containing runtime.json.")
+    wp.add_argument("--root", default=None, help="Workspace root used to locate default state dir.")
+    wp.add_argument("--cmd", default=None, help="External CLI command template (supports {prompt_file}, {step_json}, {workspace}, {step_id}, {title}).")
+    wp.add_argument("--model", default=None, help="Model name for OpenAI-compatible /chat/completions endpoint.")
+    wp.add_argument("--base-url", default=None, help="Base URL for OpenAI-compatible API (default: OPENAI_BASE_URL or https://api.openai.com/v1).")
+    wp.add_argument("--api-key-env", default="OPENAI_API_KEY", help="Env var holding API key (default: OPENAI_API_KEY).")
+    wp.add_argument("--once", action="store_true", help="Claim and execute at most one ready step, then exit.")
+    wp.add_argument("--poll-wait", type=float, default=15.0, help="Long-poll wait seconds between claims (default: 15).")
+    wp.add_argument("--max-turns", type=int, default=20, help="Max LLM tool turns per step (default: 20).")
+    wp.add_argument("--timeout", type=float, default=120.0, help="Timeout per command/API call in seconds (default: 120).")
+    args = wp.parse_args(argv)
+    state_dir = _resolve_ctl_state_dir(args)
+    try:
+        return run_worker_loop(
+            state_dir=state_dir,
+            worker_name=args.name,
+            cmd_template=args.cmd,
+            model=args.model,
+            base_url=args.base_url,
+            api_key_env=args.api_key_env,
+            once=bool(args.once),
+            poll_wait=float(args.poll_wait),
+            max_turns=int(args.max_turns),
+            timeout=float(args.timeout),
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     _configure_console()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "ctl":
         return _main_ctl(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "worker":
+        return _main_worker(raw_argv[1:])
 
     args, cfg = parse_config(raw_argv)
     if args.version:
@@ -929,6 +1123,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     board_path = workspace.primary_root / cfg.board_file
     board = MarkdownBoard(board_path, watcher=watcher, on_message=on_board_message)
     queue = OperatorQueue(cfg.state_dir / "queue.json", on_event=on_queue_event)
+
+    def on_orch_event(tag: str, message: str) -> None:
+        if not cfg.headless:
+            safe_print(_c("1;36", f"[{tag}] ") + message)
+
+    orchestrator = PlanOrchestrator(
+        cfg.state_dir / "plan.json",
+        workspace,
+        require_approval=cfg.require_approval,
+        on_event=on_orch_event,
+    )
     processes = ProcessManager(
         workspace,
         watcher,
@@ -947,6 +1152,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         board=board,
         processes=processes,
         queue=queue,
+        orchestrator=orchestrator,
         on_activity=on_mcp_activity,
     )
     server = AnywhereServer(config=cfg, runtime=runtime, oauth=None, on_http=on_http_event)
@@ -966,10 +1172,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             keep_funnel=cfg.keep_funnel,
         )
         if tunnel_handle is not None:
-            oauth = OAuthStore(cfg.state_dir / "oauth.json", tunnel_handle.issuer)
+            oauth_path = default_oauth_path(
+                tunnel_handle.issuer,
+                state_dir=cfg.state_dir,
+                isolate=cfg.isolate_oauth,
+            )
+            if not cfg.isolate_oauth and not oauth_path.exists():
+                migrate_legacy_oauth_store(
+                    oauth_path,
+                    tunnel_handle.issuer,
+                    search_roots=[cfg.state_dir, Path.home() / ".anywhere"],
+                )
+            oauth = OAuthStore(
+                oauth_path,
+                tunnel_handle.issuer,
+                extra_redirect_hosts=cfg.extra_redirect_hosts,
+            )
             server.set_oauth(oauth)
             if not oauth.has_paired_clients():
-                initial_pin = oauth.arm(label="gemini-1")
+                initial_pin = oauth.arm(label="ai-1")
         elif not cfg.bearer_token:
             raise TunnelError(
                 "No HTTPS endpoint or --bearer token configured. "
@@ -1026,6 +1247,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         watcher=watcher,
                         board=board,
                         queue=queue,
+                        orchestrator=orchestrator,
                         processes=processes,
                         server=server,
                     )

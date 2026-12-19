@@ -21,6 +21,7 @@ PAIRING_TTL_SECONDS = 300
 AUTH_CODE_TTL_SECONDS = 90
 ACCESS_TOKEN_TTL_SECONDS = 900
 REFRESH_TOKEN_TTL_SECONDS = 30 * 86400
+TOKEN_ROTATION_GRACE_SECONDS = 60
 MAX_PIN_TRIES = 5
 CONFIRMATION_TTL_SECONDS = 120
 
@@ -33,7 +34,11 @@ GOOGLE_CALLBACK_HOSTS = frozenset(
         "vertexaisearch.cloud.google.com",
     }
 )
+CHATGPT_CALLBACK_HOSTS = frozenset({"chatgpt.com"})
+CLAUDE_CALLBACK_HOSTS = frozenset({"claude.ai", "claude.com"})
+AI_CALLBACK_HOSTS = GOOGLE_CALLBACK_HOSTS | CHATGPT_CALLBACK_HOSTS | CLAUDE_CALLBACK_HOSTS
 CALLBACK_PATH_RE = re.compile(r"^/(a|r)/[A-Za-z0-9._~/-]+$")
+CHATGPT_PATH_RE = re.compile(r"^/connector/oauth/[A-Za-z0-9._~/-]+$")
 SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,256}$")
 PKCE_VERIFIER_RE = re.compile(r"^[A-Za-z0-9._~-]{43,128}$")
 STATE_RE = re.compile(r"^[ -~]{1,4096}$")
@@ -98,14 +103,122 @@ def is_valid_google_callback(uri: str) -> bool:
     return bool(CALLBACK_PATH_RE.match(parsed.path))
 
 
+def is_valid_ai_callback(uri: str, *, extra_hosts: tuple[str, ...] = ()) -> bool:
+    """Validate OAuth redirect URIs for Gemini, ChatGPT, Claude, or extra allowed hosts."""
+    if not isinstance(uri, str) or len(uri) > 512:
+        return False
+    try:
+        parsed = urlparse(uri)
+    except ValueError:
+        return False
+    hostname = (parsed.hostname or "").lower()
+    allowed_hosts = AI_CALLBACK_HOSTS | frozenset(h.strip().lower() for h in extra_hosts if h.strip())
+    if (
+        parsed.scheme != "https"
+        or hostname not in allowed_hosts
+        or parsed.port is not None
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
+        return False
+    if hostname == "vertexaisearch.cloud.google.com":
+        return parsed.path == "/oauth-redirect" or parsed.path.startswith("/oauth-redirect/")
+    if hostname in GOOGLE_CALLBACK_HOSTS:
+        return bool(CALLBACK_PATH_RE.match(parsed.path))
+    if hostname in CHATGPT_CALLBACK_HOSTS:
+        return parsed.path == "/connector_platform_oauth_redirect" or bool(CHATGPT_PATH_RE.match(parsed.path))
+    if hostname in CLAUDE_CALLBACK_HOSTS:
+        return parsed.path == "/api/mcp/auth_callback"
+    return parsed.path.startswith("/") and len(parsed.path) > 1
+
+
+def migrate_legacy_oauth_store(
+    target_path: Path,
+    issuer: str,
+    *,
+    search_roots: list[Path] | None = None,
+) -> int:
+    """Merge paired OAuth clients from legacy per-workspace `oauth.json` files matching `issuer`."""
+    target = Path(target_path)
+    if target.exists():
+        return 0
+    norm_issuer = (issuer or "").strip().rstrip("/")
+    roots = search_roots if search_roots is not None else [Path.home() / ".anywhere"]
+
+    candidates: list[tuple[float, Path]] = []
+    seen_paths: set[Path] = set()
+    for root in roots:
+        base = Path(root)
+        if not base.exists() or not base.is_dir():
+            continue
+        direct = base / "oauth.json"
+        if direct.is_file() and direct not in seen_paths and direct != target:
+            seen_paths.add(direct)
+            try:
+                candidates.append((direct.stat().st_mtime, direct))
+            except OSError:
+                pass
+        for nested in base.glob("*/oauth.json"):
+            if nested.is_file() and nested not in seen_paths and nested != target:
+                seen_paths.add(nested)
+                try:
+                    candidates.append((nested.stat().st_mtime, nested))
+                except OSError:
+                    pass
+
+    candidates.sort(key=lambda item: item[0])
+    merged_clients: dict[str, Any] = {}
+    for _, src in candidates:
+        try:
+            raw = json.loads(src.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if raw.get("version") != 1 or str(raw.get("issuer", "")).rstrip("/") != norm_issuer:
+            continue
+        clients = raw.get("clients")
+        if not isinstance(clients, dict):
+            continue
+        for cid, c in clients.items():
+            if isinstance(c, dict) and c.get("paired"):
+                merged_clients[str(cid)] = c
+
+    if not merged_clients:
+        return 0
+
+    payload = {
+        "version": 1,
+        "issuer": norm_issuer,
+        "pending_pair": None,
+        "clients": merged_clients,
+    }
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        chmod_private(tmp)
+        atomic_replace(tmp, target)
+        chmod_private(target)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    return len(merged_clients)
+
+
 class OAuthStore:
-    """Persistent multi-client OAuth 2.0 store with hashed credentials and PKCE."""
+    """Persistent multi-client OAuth 2.0/2.1 store across ChatGPT, Gemini, Claude, and other AI clients."""
 
     def __init__(
         self,
         db_path: Path,
         issuer: str,
-        accept_redirect: Callable[[str], bool] = is_valid_google_callback,
+        accept_redirect: Callable[[str], bool] | None = None,
+        *,
+        extra_redirect_hosts: tuple[str, ...] = (),
     ) -> None:
         parsed = urlparse(issuer)
         if parsed.scheme not in {"https", "http"} or not parsed.netloc:
@@ -113,9 +226,15 @@ class OAuthStore:
         self._db_path = Path(db_path)
         self._issuer = issuer.rstrip("/")
         self._resource = f"{self._issuer}/mcp"
-        self._accept_redirect = accept_redirect
+        self._extra_redirect_hosts = tuple(h.strip().lower() for h in extra_redirect_hosts if h.strip())
+        self._accept_redirect = accept_redirect or (
+            lambda uri: is_valid_ai_callback(uri, extra_hosts=self._extra_redirect_hosts)
+        )
         self._form_key = secrets.token_bytes(32)
         self._lock = threading.RLock()
+
+    def accepts_redirect(self, uri: str) -> bool:
+        return bool(self._accept_redirect(uri))
 
     @property
     def issuer(self) -> str:
@@ -446,12 +565,25 @@ class OAuthStore:
         access = _opaque()
         refresh = _opaque()
         now = time.time()
-        client["tokens"] = {
+        old_tokens = client.get("tokens") or {}
+        new_tokens: dict[str, Any] = {
             "access_hash": _sha256_b64(access),
             "access_until": now + ACCESS_TOKEN_TTL_SECONDS,
             "refresh_hash": _sha256_b64(refresh),
             "refresh_until": now + REFRESH_TOKEN_TTL_SECONDS,
         }
+        old_access_hash = old_tokens.get("access_hash")
+        old_access_until = float(old_tokens.get("access_until", 0) or 0)
+        if old_access_hash and old_access_until > now:
+            new_tokens["prev_access_hash"] = old_access_hash
+            new_tokens["prev_access_until"] = min(old_access_until, now + TOKEN_ROTATION_GRACE_SECONDS)
+        old_refresh_hash = old_tokens.get("refresh_hash")
+        old_refresh_until = float(old_tokens.get("refresh_until", 0) or 0)
+        if old_refresh_hash and old_refresh_until > now:
+            new_tokens["prev_refresh_hash"] = old_refresh_hash
+            new_tokens["prev_refresh_until"] = min(old_refresh_until, now + TOKEN_ROTATION_GRACE_SECONDS)
+
+        client["tokens"] = new_tokens
         client["last_token_at"] = now
         self._save(data)
         return {
@@ -514,13 +646,17 @@ class OAuthStore:
             assert client is not None
             tokens = client.get("tokens")
             now = time.time()
-            if (
-                not tokens
-                or now >= tokens.get("refresh_until", 0)
-                or not SAFE_TOKEN_RE.match(refresh_token or "")
-                or not _safe_equal(tokens["refresh_hash"], _sha256_b64(refresh_token))
-                or (resource and resource != self._resource)
-            ):
+            if not tokens or not SAFE_TOKEN_RE.match(refresh_token or "") or (resource and resource != self._resource):
+                raise OAuthError("request denied")
+            cur_match = now < tokens.get("refresh_until", 0) and _safe_equal(
+                tokens.get("refresh_hash", ""), _sha256_b64(refresh_token)
+            )
+            prev_match = (
+                bool(tokens.get("prev_refresh_hash"))
+                and now < float(tokens.get("prev_refresh_until", 0) or 0)
+                and _safe_equal(str(tokens["prev_refresh_hash"]), _sha256_b64(refresh_token))
+            )
+            if not (cur_match or prev_match):
                 raise OAuthError("request denied")
             return self._issue_tokens(client, data)
 
@@ -535,11 +671,17 @@ class OAuthStore:
                 if not client.get("paired"):
                     continue
                 tokens = client.get("tokens")
-                if (
-                    tokens
-                    and now < tokens.get("access_until", 0)
-                    and _safe_equal(tokens["access_hash"], token_hash)
-                ):
+                if not tokens:
+                    continue
+                cur_ok = now < tokens.get("access_until", 0) and _safe_equal(
+                    tokens.get("access_hash", ""), token_hash
+                )
+                prev_ok = (
+                    bool(tokens.get("prev_access_hash"))
+                    and now < float(tokens.get("prev_access_until", 0) or 0)
+                    and _safe_equal(str(tokens["prev_access_hash"]), token_hash)
+                )
+                if cur_ok or prev_ok:
                     return {
                         "client_id": client["id"],
                         "label": client.get("label") or client["id"][:8],
