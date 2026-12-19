@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "extends": "prism",
+  "colors": {
+    "accent_brand": "#CEABFF",
+    "role_worker": {
+      "hex": "#72DBFF",
+      "ansi256": 81,
+      "ansi16": 96
+    },
+    "dropdown_selected": "#34275A"
+  }
+}

@@ -7,13 +7,13 @@ import os
 import shlex
 import subprocess
 import tempfile
-import urllib.error
 import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any
 
 from .control import ControlError, admin_request
+from .llm import chat_with_tools
+from .providers import ProviderStore
 
 
 def format_step_prompt(claimed: dict[str, Any], *, worker_name: str, workspace: str) -> str:
@@ -120,57 +120,13 @@ def _run_cmd_step(
             )
 
 
-def _mcp_tools_to_openai(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    converted: list[dict[str, Any]] = []
-    for t in tools:
-        schema = t.get("inputSchema") or {"type": "object", "properties": {}}
-        converted.append(
-            {
-                "type": "function",
-                "function": {
-                    "name": str(t["name"]),
-                    "description": str(t.get("description", ""))[:1024],
-                    "parameters": schema,
-                },
-            }
-        )
-    return converted
-
-
-def _chat_completions(
-    *,
-    base_url: str,
-    api_key: str | None,
-    model: str,
-    messages: list[dict[str, Any]],
-    tools: list[dict[str, Any]],
-    timeout: float,
-) -> dict[str, Any]:
-    endpoint = base_url.rstrip("/") + "/chat/completions"
-    payload = {"model": model, "messages": messages}
-    if tools:
-        payload["tools"] = tools
-    data = json.dumps(payload).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    req = urllib.request.Request(endpoint, data=data, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read(4096).decode("utf-8", errors="replace")
-        raise RuntimeError(f"LLM HTTP {exc.code}: {err_body or exc.reason}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"LLM request failed: {exc.reason}") from exc
-
-
 def _run_openai_step(
     state_dir: Path,
     *,
     worker_name: str,
     model: str,
     base_url: str,
+    protocol: str = "openai",
     api_key: str | None,
     claimed: dict[str, Any],
     workspace: str,
@@ -181,52 +137,42 @@ def _run_openai_step(
     sid = str(st["id"])
     q = urllib.parse.urlencode({"actor": worker_name})
     tools_info = admin_request(state_dir, "GET", f"/_admin/tools?{q}")
-    openai_tools = _mcp_tools_to_openai(list(tools_info.get("tools") or []))
+    mcp_tools = list(tools_info.get("tools") or [])
 
+    sys_prompt = (
+        f"You are autonomous worker `{worker_name}` connected to Anywhere. "
+        "Complete your assigned step using the provided tools, run verification, "
+        "and finish by calling `worker_step` (`complete`, `fail`, or `handback`)."
+    )
     messages: list[dict[str, Any]] = [
-        {
-            "role": "system",
-            "content": (
-                f"You are autonomous worker `{worker_name}` connected to Anywhere. "
-                "Complete your assigned step using the provided tools, run verification, "
-                "and finish by calling `worker_step` (`complete`, `fail`, or `handback`)."
-            ),
-        },
         {"role": "user", "content": format_step_prompt(claimed, worker_name=worker_name, workspace=workspace)},
     ]
 
     reported = False
     last_text = ""
     for _ in range(max(1, int(max_turns))):
-        resp = _chat_completions(
+        resp = chat_with_tools(
+            protocol=protocol,
             base_url=base_url,
-            api_key=api_key,
             model=model,
+            api_key=api_key,
+            system_prompt=sys_prompt,
             messages=messages,
-            tools=openai_tools,
+            tools=mcp_tools,
             timeout=timeout,
         )
-        choices = resp.get("choices") or []
-        if not choices:
-            break
-        msg = choices[0].get("message") or {}
-        messages.append(msg)
-        if msg.get("content"):
-            last_text = str(msg["content"]).strip()
+        messages.append(resp["raw_message"])
+        if resp.get("text"):
+            last_text = str(resp["text"]).strip()
 
-        tool_calls = msg.get("tool_calls") or []
+        tool_calls = resp.get("tool_calls") or []
         if not tool_calls:
             break
 
         for tc in tool_calls:
-            tc_id = str(tc.get("id") or "call_0")
-            fn = tc.get("function") or {}
-            fn_name = str(fn.get("name") or "")
-            raw_args = fn.get("arguments") or "{}"
-            try:
-                fn_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-            except json.JSONDecodeError:
-                fn_args = {}
+            tc_id = str(tc["id"])
+            fn_name = str(tc["name"])
+            fn_args = tc["arguments"] if isinstance(tc["arguments"], dict) else {}
 
             tool_resp = admin_request(
                 state_dir,
@@ -267,8 +213,11 @@ def run_worker_loop(
     state_dir: Path,
     worker_name: str = "worker-1",
     cmd_template: str | None = None,
+    profile: str | None = None,
+    providers_file: Path | None = None,
     model: str | None = None,
     base_url: str | None = None,
+    protocol: str | None = None,
     api_key_env: str = "OPENAI_API_KEY",
     once: bool = False,
     poll_wait: float = 15.0,
@@ -277,11 +226,25 @@ def run_worker_loop(
     on_log: Any = print,
 ) -> int:
     """Run the hybrid local worker loop against a running Anywhere instance."""
+    store = ProviderStore(providers_file)
+    loaded_prof: dict[str, Any] | None = None
     if not cmd_template and not model:
-        raise ValueError("Provide either --cmd '<template>' or --model '<model>' (OpenAI-compatible endpoint).")
+        loaded_prof = store.get_profile(profile or "worker")
+        if loaded_prof is None:
+            raise ValueError(
+                "No worker model configured. Run `anywhere setup`, pass `--profile <name>`, "
+                "or specify `--model <model>` / `--cmd '<template>'`."
+            )
 
-    effective_base = (base_url or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").strip()
-    api_key = os.environ.get(api_key_env) if api_key_env else None
+    eff_model = model or (loaded_prof["model"] if loaded_prof else None)
+    eff_base = (
+        base_url
+        or (loaded_prof["base_url"] if loaded_prof else None)
+        or os.environ.get("OPENAI_BASE_URL")
+        or "https://api.openai.com/v1"
+    ).strip()
+    eff_proto = (protocol or (loaded_prof["protocol"] if loaded_prof else "openai")).strip().lower()
+    api_key = store.resolve_api_key(loaded_prof) if loaded_prof else (os.environ.get(api_key_env) if api_key_env else None)
 
     try:
         admin_request(
@@ -294,7 +257,7 @@ def run_worker_loop(
         on_log(f"Worker connection error: {exc}")
         return 1
 
-    on_log(f"[worker {worker_name}] Connected to Anywhere ({'cmd' if cmd_template else model}). Waiting for plan steps...")
+    on_log(f"[worker {worker_name}] Connected to Anywhere ({'cmd' if cmd_template else eff_model}). Waiting for plan steps...")
     while True:
         try:
             claim_resp = admin_request(
@@ -332,8 +295,9 @@ def run_worker_loop(
                 res = _run_openai_step(
                     state_dir,
                     worker_name=worker_name,
-                    model=str(model),
-                    base_url=effective_base,
+                    model=str(eff_model),
+                    base_url=eff_base,
+                    protocol=eff_proto,
                     api_key=api_key,
                     claimed=claimed,
                     workspace=ws_dir,

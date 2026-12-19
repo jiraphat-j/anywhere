@@ -27,13 +27,17 @@ from .config import (
     default_oauth_path,
     default_state_dir,
 )
+from .chat_runner import run_interactive_chat
 from .control import ControlError, admin_request, remove_runtime_info, write_runtime_info
 from .mcp import McpRuntime
 from .oauth import OAuthStore, migrate_legacy_oauth_store
 from .orchestrator import VALID_ROLES, PlanOrchestrator
+from .providers import ProviderStore, run_setup_wizard
 from .queue import OperatorQueue, QueueItem
 from .server import AnywhereServer
+from .themes import ThemeCliError, ThemeError, ThemeManager
 from .tools.shell import ProcessManager, validate_sudo_password
+from .tui import SERVER_SLASH_COMMANDS, TuiConsole
 from .tunnel import TunnelError, TunnelHandle, start_tunnel
 from .watcher import ChangeEvent, WorkspaceWatcher, format_relative_age
 from .worker_runner import run_worker_loop
@@ -152,6 +156,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow http://127.0.0.1 issuer for local testing without HTTPS.",
     )
+    parser.add_argument("--theme", default=None, help="Theme ID: prism | frost | ember | <custom> (default: saved or prism).")
+    parser.add_argument("--ascii", action="store_true", help="Force ASCII box-drawing and glyphs (for minimal VMs/locales).")
     parser.add_argument("--version", action="store_true", help="Print version and exit.")
     return parser
 
@@ -226,44 +232,56 @@ def _print_banner(
     oauth: OAuthStore | None,
     initial_pin: dict[str, str] | None,
     processes: ProcessManager | None = None,
+    orchestrator: PlanOrchestrator | None = None,
+    console: TuiConsole | None = None,
 ) -> None:
-    roots_display = ", ".join(f"{r.name} ({r.path})" for r in workspace.roots)
-    print(_c("1;36", f"Anywhere v{__version__}") + _c("90", " — AI-Agent MCP Bridge"))
-    print(f"  Workspace : {roots_display}")
-    print(f"  Mode      : {_c('1;33', cfg.mode)}")
-    if processes is not None:
-        print(f"  Shell     : {processes.default_shell_name} (available: {', '.join(processes.available_shells)})")
-    if cfg.computer_use:
-        print(f"  Desktop   : {_c('1;33', 'enabled (--computer-use)')}")
-    if cfg.allow_sudo and processes is not None:
-        print(f"  Sudo      : {_c('1;33', f'enabled ({processes.sudo_mode}; VM password never sent to AI)')}")
-    print(f"  Board     : {cfg.board_file}")
-    print(f"  Local HTTP: http://{cfg.host}:{local_port}")
-    if tunnel_handle is not None:
-        print(f"  MCP URL   : {_c('1;32', tunnel_handle.mcp_url)}")
-        if tunnel_handle.note:
-            print(f"  Ingress   : {tunnel_handle.note}")
-    else:
-        print(
-            _c(
-                "33",
-                "  HTTPS URL : none configured (pass --tunnel tailscale, --tunnel cloudflared, or --url https://... for Gemini App)",
-            )
+    mcp_url = tunnel_handle.mcp_url if tunnel_handle is not None else f"http://{cfg.host}:{local_port}/mcp"
+    tunnel_label = cfg.tunnel if tunnel_handle is not None else "off"
+    extra_note = ""
+    if initial_pin is not None:
+        extra_note = f"Pairing {initial_pin['pin']} (label={initial_pin['label']}, valid 5m; /pair for more)"
+    elif tunnel_handle is None and not cfg.bearer_token:
+        extra_note = "No HTTPS URL configured (pass --tunnel tailscale or --url https://...)"
+
+    planner_label = "unassigned"
+    worker_label = "none"
+    if orchestrator is not None:
+        agents = orchestrator.list_roles().get("agents", [])
+        planners = [a["agent"] for a in agents if a["role"] == "planner"]
+        workers = [a["agent"] for a in agents if a["role"] == "worker"]
+        if planners:
+            planner_label = f"{planners[0]} · {'editable' if cfg.planner_edit else 'read-only'}"
+        if workers:
+            worker_label = f"{workers[0]} × {len(workers)}" if len(workers) > 1 else workers[0]
+
+    if console is not None:
+        lines = console.renderer.render_startup_card(
+            version=__version__,
+            workspace=str(workspace.primary_root),
+            mode=cfg.mode,
+            mcp_url=mcp_url,
+            mcp_online=True,
+            tunnel=tunnel_label,
+            planner_label=planner_label,
+            worker_label=worker_label,
+            extra_notice=extra_note,
         )
-    if oauth is not None:
-        clients = oauth.list_clients()
-        print(f"  Paired AIs: {len(clients)}")
-        if initial_pin is not None:
-            print(
-                f"  Pairing   : {_c('1;35', initial_pin['pin'])} "
-                f"(label={initial_pin['label']}, valid 5m; use /pair for another AI)"
-            )
-    elif cfg.bearer_token:
-        print("  Auth      : Static Bearer token enabled (--bearer)")
-    if not cfg.headless:
-        print(_c("90", "  Commands  : /planner | /worker | /plan | /approve | /steer | /queue | /pair | /lock | /mode | /quit"))
-    else:
-        print(_c("90", "  Control   : anywhere ctl status | plan | approve | roles | steer | queue | pair | mode | say"))
+        console.write_lines(lines)
+        if tunnel_handle is not None and tunnel_handle.note:
+            console.write_line(console.themes.fg("text_muted", f"  Ingress   {tunnel_handle.note}"))
+        if oauth is not None:
+            console.write_line(console.themes.fg("text_muted", f"  Paired    {len(oauth.list_clients())} OAuth client(s) · type / for commands"))
+        elif cfg.bearer_token:
+            console.write_line(console.themes.fg("text_muted", "  Auth      Static Bearer token enabled"))
+        console.write_line("")
+        return
+
+    print(_c("1;36", f"Anywhere v{__version__}") + _c("90", " — AI-Agent MCP Bridge"))
+    print(f"  Workspace : {workspace.primary_root}")
+    print(f"  Mode      : {_c('1;33', cfg.mode)}")
+    print(f"  MCP URL   : {mcp_url}")
+    if extra_note:
+        print(f"  {extra_note}")
     print("", flush=True)
 
 
@@ -341,6 +359,8 @@ def _handle_slash_command(
     orchestrator: PlanOrchestrator | None = None,
     processes: ProcessManager | None = None,
     server: AnywhereServer | None = None,
+    theme_manager: ThemeManager | None = None,
+    console: TuiConsole | None = None,
 ) -> bool:
     """Handle one interactive slash command. Returns False when `/quit` is requested."""
     line = raw_line.strip()
@@ -435,6 +455,56 @@ def _handle_slash_command(
             "  /status                Print current runtime summary\n"
             "  /quit                  Stop Anywhere cleanly"
         )
+        return True
+
+    if cmd == "/theme":
+        mgr = theme_manager or ThemeManager()
+        if not args:
+            if console is not None and console.rich_tty:
+                chosen, warn = console.pick_theme()
+                if chosen is not None:
+                    console.write_line(console.themes.fg("status_ok", f"Theme applied: {chosen.label} ({chosen.id})"))
+                    if warn:
+                        console.write_line(console.themes.fg("status_warn", warn))
+                else:
+                    console.write_line(console.themes.fg("text_muted", "Theme selection cancelled."))
+            else:
+                for info in mgr.list_themes():
+                    marks = ", ".join(k for k in ("active", "saved") if info[k])
+                    print(f"  - {info['id']}" + (f" ({marks})" if marks else ""))
+            return True
+        sub = args[0].lower()
+        if sub == "list":
+            for info in mgr.list_themes():
+                marks = ", ".join(k for k in ("active", "saved") if info[k])
+                print(f"  - {info['id']}" + (f" ({marks})" if marks else ""))
+            return True
+        if sub == "reset":
+            chosen, warn = mgr.reset()
+            print(f"Theme reset to {chosen.id}." + (f" {warn}" if warn else ""))
+            return True
+        if sub == "reload":
+            try:
+                chosen = mgr.reload()
+                print(f"Reloaded theme {chosen.id}.")
+            except ThemeError as exc:
+                print(str(exc))
+            return True
+        if sub == "new":
+            if len(args) < 2:
+                print("Usage: /theme new <id>")
+                return True
+            try:
+                fp = mgr.create_custom(args[1])
+                print(f"Created custom theme: {fp} (activate with /theme {args[1].lower()})")
+            except ThemeError as exc:
+                print(str(exc))
+            return True
+        try:
+            chosen, warn = mgr.apply(sub, persist=True)
+            print(f"Theme applied: {chosen.label} ({chosen.id})." + (f" {warn}" if warn else ""))
+        except ThemeError as exc:
+            print(str(exc))
         return True
 
     if cmd == "/planner":
@@ -1013,11 +1083,14 @@ def _main_worker(argv: Sequence[str]) -> int:
         description="Hybrid local Worker loop: execute Planner steps via an external CLI (--cmd) or OpenAI-compatible HTTP API (--model).",
     )
     wp.add_argument("--name", default="worker-1", help="Worker agent label (default: worker-1).")
+    wp.add_argument("--profile", default=None, help="Saved provider profile name from `anywhere setup` (default: default_worker).")
+    wp.add_argument("--providers-file", default=None, help="Optional custom providers.json path.")
     wp.add_argument("--state-dir", default=None, help="State directory containing runtime.json.")
     wp.add_argument("--root", default=None, help="Workspace root used to locate default state dir.")
     wp.add_argument("--cmd", default=None, help="External CLI command template (supports {prompt_file}, {step_json}, {workspace}, {step_id}, {title}).")
-    wp.add_argument("--model", default=None, help="Model name for OpenAI-compatible /chat/completions endpoint.")
-    wp.add_argument("--base-url", default=None, help="Base URL for OpenAI-compatible API (default: OPENAI_BASE_URL or https://api.openai.com/v1).")
+    wp.add_argument("--model", default=None, help="Model name for OpenAI-compatible/Anthropic endpoint.")
+    wp.add_argument("--base-url", default=None, help="Base URL for LLM API endpoint.")
+    wp.add_argument("--protocol", choices=["openai", "anthropic"], default=None, help="LLM API protocol override.")
     wp.add_argument("--api-key-env", default="OPENAI_API_KEY", help="Env var holding API key (default: OPENAI_API_KEY).")
     wp.add_argument("--once", action="store_true", help="Claim and execute at most one ready step, then exit.")
     wp.add_argument("--poll-wait", type=float, default=15.0, help="Long-poll wait seconds between claims (default: 15).")
@@ -1030,8 +1103,11 @@ def _main_worker(argv: Sequence[str]) -> int:
             state_dir=state_dir,
             worker_name=args.name,
             cmd_template=args.cmd,
+            profile=args.profile,
+            providers_file=Path(args.providers_file) if args.providers_file else None,
             model=args.model,
             base_url=args.base_url,
+            protocol=args.protocol,
             api_key_env=args.api_key_env,
             once=bool(args.once),
             poll_wait=float(args.poll_wait),
@@ -1043,6 +1119,122 @@ def _main_worker(argv: Sequence[str]) -> int:
         return 2
 
 
+def _main_setup(argv: Sequence[str]) -> int:
+    sp = argparse.ArgumentParser(
+        prog="anywhere setup",
+        description="Configure model-agnostic API profiles (Planner & Worker) safely in ~/.anywhere/providers.json (no plaintext keys).",
+    )
+    sp.add_argument("--list", action="store_true", help="List saved profiles with masked key status.")
+    sp.add_argument("--profile", default=None, help="Non-interactive profile alias to save.")
+    sp.add_argument("--provider", default=None, help="Preset: openai|gemini|anthropic|openrouter|ollama|lmstudio|deepseek|groq|custom.")
+    sp.add_argument("--model", default=None, help="Model ID to save.")
+    sp.add_argument("--base-url", default=None, help="Optional base URL override.")
+    sp.add_argument("--protocol", choices=["openai", "anthropic"], default=None, help="API protocol override.")
+    sp.add_argument("--api-key-env", default=None, help="Environment variable holding the API key.")
+    sp.add_argument("--role", choices=["planner", "worker", "both"], default=None, help="Set as default planner/worker profile.")
+    sp.add_argument("--workers", type=int, default=1, help="Default parallel worker count (1-16).")
+    sp.add_argument("--providers-file", default=None, help="Optional custom providers.json path.")
+    sp.add_argument("--theme", default=None, help="Launch theme ID.")
+    sp.add_argument("--ascii", action="store_true", help="Force ASCII glyphs.")
+    args = sp.parse_args(argv)
+
+    store = ProviderStore(Path(args.providers_file) if args.providers_file else None)
+    theme_mgr = ThemeManager()
+    try:
+        theme_mgr.resolve_launch_theme(cli_theme=args.theme)
+    except ThemeCliError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.list:
+        profiles = store.list_profiles()
+        if not profiles:
+            print("No provider profiles saved yet. Run `anywhere setup`.")
+            return 0
+        for p in profiles:
+            tags = []
+            if p["is_default_planner"]:
+                tags.append("planner")
+            if p["is_default_worker"]:
+                tags.append("worker")
+            tag_s = f" [{', '.join(tags)}]" if tags else ""
+            print(f"  - {p['name']}{tag_s}: {p['provider']} ({p['protocol']}) / {p['model']} | {p['key_display']}")
+        return 0
+
+    if args.profile or args.provider or args.model:
+        missing = [k for k, v in (("--profile", args.profile), ("--provider", args.provider), ("--model", args.model)) if not v]
+        if missing:
+            print(f"Error: missing required flag(s) for non-interactive setup: {', '.join(missing)}", file=sys.stderr)
+            return 2
+        try:
+            saved = store.save_profile(
+                args.profile,
+                provider=args.provider,
+                model=args.model,
+                base_url=args.base_url,
+                protocol=args.protocol,
+                api_key_env=args.api_key_env,
+                set_default_for=args.role,
+                workers=args.workers,
+            )
+            print(f"Saved profile `{saved['name']}` ({saved['provider']} / {saved['model']}) to {store.path}")
+            return 0
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+    if not sys.stdin.isatty():
+        print("Error: interactive setup requires a TTY. Pass --profile, --provider, and --model.", file=sys.stderr)
+        return 2
+
+    return run_setup_wizard(store, theme_mgr, force_ascii=bool(args.ascii))
+
+
+def _main_run(argv: Sequence[str]) -> int:
+    rp = argparse.ArgumentParser(
+        prog="anywhere run",
+        description="OpenCode-style interactive Planner/Worker terminal agent powered by your configured API profiles.",
+    )
+    rp.add_argument("path", nargs="?", default=".", help="Workspace directory (default: current directory).")
+    rp.add_argument("--planner", default=None, help="Planner profile alias (default: saved default_planner).")
+    rp.add_argument("--worker", default=None, help="Worker profile alias (default: saved default_worker).")
+    rp.add_argument("--single", default=None, help="Run a single model profile directly (general role).")
+    rp.add_argument("--mode", choices=VALID_MODES, default=None, help="Permission mode: ro | edit | full.")
+    rp.add_argument("--planner-edit", action="store_true", help="Allow Planner to edit/run commands directly.")
+    rp.add_argument("--require-approval", action="store_true", help="Wait for /approve before Workers execute plans.")
+    rp.add_argument("--providers-file", default=None, help="Optional custom providers.json path.")
+    rp.add_argument("--theme", default=None, help="Launch theme ID (prism|frost|ember|<custom>).")
+    rp.add_argument("--ascii", action="store_true", help="Force ASCII glyphs.")
+    args = rp.parse_args(argv)
+
+    theme_mgr = ThemeManager()
+    try:
+        theme_mgr.resolve_launch_theme(cli_theme=args.theme)
+    except ThemeCliError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    ws_root = Path(args.path).expanduser().resolve()
+    base = Config.from_env()
+    cfg = Config(
+        roots=[ws_root],
+        mode=args.mode or base.mode,
+        state_dir=default_state_dir(ws_root),
+        planner_edit=bool(args.planner_edit or base.planner_edit),
+        require_approval=bool(args.require_approval or base.require_approval),
+    )
+    store = ProviderStore(Path(args.providers_file) if args.providers_file else None)
+    return run_interactive_chat(
+        cfg=cfg,
+        theme_manager=theme_mgr,
+        store=store,
+        planner_profile_name=args.planner,
+        worker_profile_name=args.worker,
+        single_profile_name=args.single,
+        force_ascii=bool(args.ascii),
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     _configure_console()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -1050,17 +1242,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _main_ctl(raw_argv[1:])
     if raw_argv and raw_argv[0] == "worker":
         return _main_worker(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "setup":
+        return _main_setup(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "run":
+        return _main_run(raw_argv[1:])
 
     args, cfg = parse_config(raw_argv)
     if args.version:
         print(f"anywhere {__version__}")
         return 0
 
-    print_lock = threading.Lock()
+    theme_mgr = ThemeManager()
+    try:
+        theme_mgr.resolve_launch_theme(cli_theme=getattr(args, "theme", None))
+    except ThemeCliError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    console = TuiConsole(
+        theme_manager=theme_mgr,
+        commands=SERVER_SLASH_COMMANDS,
+        force_ascii=bool(getattr(args, "ascii", False)),
+    )
 
     def safe_print(line: str) -> None:
-        with print_lock:
-            print(line, flush=True)
+        console.write_line(line)
 
     def on_file_event(ev: ChangeEvent) -> None:
         if not cfg.headless:
@@ -1211,7 +1417,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         issuer=tunnel_handle.issuer if tunnel_handle is not None else None,
         workspace=workspace.primary_root,
     )
-    _print_banner(cfg, workspace, local_port, tunnel_handle, oauth, initial_pin, processes=processes)
+    _print_banner(
+        cfg,
+        workspace,
+        local_port,
+        tunnel_handle,
+        oauth,
+        initial_pin,
+        processes=processes,
+        orchestrator=orchestrator,
+        console=console if not cfg.headless else None,
+    )
+    for warn in theme_mgr.pop_warnings():
+        safe_print(theme_mgr.fg("status_warn", warn))
 
     stop_event = threading.Event()
 
@@ -1233,11 +1451,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 stop_event.wait(timeout=0.5)
         else:
             while not stop_event.is_set():
-                try:
-                    raw = input()
-                except EOFError:
-                    break
-                except KeyboardInterrupt:
+                raw = console.read_line()
+                if raw is None:
                     break
                 if raw.strip():
                     keep_going = _handle_slash_command(
@@ -1250,6 +1465,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         orchestrator=orchestrator,
                         processes=processes,
                         server=server,
+                        theme_manager=theme_mgr,
+                        console=console,
                     )
                     if not keep_going:
                         break
