@@ -620,3 +620,14 @@ class ThemeManager:
             return f"\x1b[{';'.join(parts)}m{text}\x1b[0m"
         parts = (["1"] if bold else []) + [_fg_seq(fg_tok, mode), _bg_seq(bg_tok, mode)]
         return f"\x1b[{';'.join(p for p in parts if p)}m{text}\x1b[0m"
+
+    def surface_line(self, styled_text: str) -> str:
+        if not styled_text:
+            return ""
+        with self._lock:
+            mode = self._color_mode
+            if mode not in {"truecolor", "ansi256"}:
+                return styled_text
+            bg_code = _bg_seq(self._active.color("bg_surface"), mode)
+        bg = f"\x1b[{bg_code}m"
+        return f"{bg}{styled_text.replace(chr(27) + '[0m', chr(27) + '[0m' + bg)}\x1b[0m"

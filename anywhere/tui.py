@@ -434,16 +434,16 @@ class Renderer:
                 lines.append(self.themes.fg("status_warn", self._fit_text(extra_notice, w)))
             return lines
 
-        top = self.themes.fg("border_muted", g.tl + (g.h * max(0, w - 2)) + g.tr)
-        bot = self.themes.fg("border_muted", g.bl + (g.h * max(0, w - 2)) + g.br)
+        top = self.themes.surface_line(self.themes.fg("border_muted", g.tl + (g.h * max(0, w - 2)) + g.tr))
+        bot = self.themes.surface_line(self.themes.fg("border_muted", g.bl + (g.h * max(0, w - 2)) + g.br))
         inner = w - 4
         lines = [top]
 
         if w < 80:
             left_hdr = self.themes.fg("accent_brand", f"{g.brand} Anywhere", bold=True) + " " + self.themes.fg("text_primary", f"v{version}")
             hdr_plain = f"{g.brand} Anywhere v{version}"
-            lines.append(self._box_line(left_hdr, display_width(hdr_plain), w))
-            lines.append(self._box_line(self.themes.fg(status_tok, status_txt), display_width(status_txt), w))
+            lines.append(self.themes.surface_line(self._box_line(left_hdr, display_width(hdr_plain), w)))
+            lines.append(self.themes.surface_line(self._box_line(self.themes.fg(status_tok, status_txt), display_width(status_txt), w)))
             for k, v, tok in (
                 ("Workspace", elide_middle(workspace, inner - 11, g.ellipsis), "text_primary"),
                 ("Mode", mode, "status_warn" if mode == "full" else "text_primary"),
@@ -455,7 +455,7 @@ class Renderer:
                 k_fit = pad_cells(k, 11)
                 v_fit = self._fit_text(v, max(1, inner - 11))
                 styled = self.themes.fg("text_muted", k_fit) + self.themes.fg(tok, v_fit)
-                lines.append(self._box_line(styled, display_width(k_fit) + display_width(v_fit), w))
+                lines.append(self.themes.surface_line(self._box_line(styled, display_width(k_fit) + display_width(v_fit), w)))
         else:
             right_col = int(w * 0.64) - 2  # relative to inner content area
             left_w = max(20, right_col - 2)
@@ -468,7 +468,9 @@ class Renderer:
                     l_pad = max(0, right_col - display_width(l_plain))
                     r_plain = status_txt
                     r_st = self.themes.fg(status_tok, status_txt)
-                    return self._box_line(l_st + (" " * l_pad) + r_st, display_width(l_plain) + l_pad + display_width(r_plain), w)
+                    return self.themes.surface_line(
+                        self._box_line(l_st + (" " * l_pad) + r_st, display_width(l_plain) + l_pad + display_width(r_plain), w)
+                    )
 
                 l_val = elide_middle(lv, max(1, left_w - 11), g.ellipsis) if lk in {"Workspace", "MCP"} else self._fit_text(lv, max(1, left_w - 11))
                 l_k_pad = pad_cells(lk, 11)
@@ -480,7 +482,7 @@ class Renderer:
                 r_val = self._fit_text(rv, max(1, right_w - 8))
                 r_st = self.themes.fg("text_muted", r_k_pad) + self.themes.fg(rtok, r_val)
                 total_plain = l_plain_len + len(mid_pad) + display_width(r_k_pad) + display_width(r_val)
-                return self._box_line(l_st + mid_pad + r_st, total_plain, w)
+                return self.themes.surface_line(self._box_line(l_st + mid_pad + r_st, total_plain, w))
 
             lines.append(_two_col("", "", "", "", "", "", hdr=True))
             lines.append(_two_col("Workspace", workspace, "accent_brand", "Mode", mode, "text_primary"))
@@ -489,7 +491,7 @@ class Renderer:
 
         if extra_notice:
             note_fit = self._fit_text(extra_notice, inner)
-            lines.append(self._box_line(self.themes.fg("status_warn", note_fit), display_width(note_fit), w))
+            lines.append(self.themes.surface_line(self._box_line(self.themes.fg("status_warn", note_fit), display_width(note_fit), w)))
         lines.append(bot)
         return lines
 
@@ -524,13 +526,14 @@ class Renderer:
         inner = card_w - 4
         hdr_title = self._fit_text(f" P-{plan_id}  {goal} ", max(6, card_w - 6))
         dash_rem = max(0, card_w - 3 - display_width(hdr_title))
-        top = (
-            indent
-            + self.themes.fg("border_muted", g.tl + g.h)
+        top = indent + self.themes.surface_line(
+            self.themes.fg("border_muted", g.tl + g.h)
             + self.themes.fg("text_primary", hdr_title, bold=True)
             + self.themes.fg("border_muted", (g.h * dash_rem) + g.tr)
         )
-        bot = indent + self.themes.fg("border_muted", g.bl + (g.h * max(0, card_w - 2)) + g.br)
+        bot = indent + self.themes.surface_line(
+            self.themes.fg("border_muted", g.bl + (g.h * max(0, card_w - 2)) + g.br)
+        )
         lines = [top]
         for st in steps:
             raw_id = str(st.get("id", "?"))
@@ -562,7 +565,7 @@ class Renderer:
             )
             pad = " " * max(0, inner - plain_len)
             edge = self.themes.fg("border_muted", g.v)
-            lines.append(f"{indent}{edge} {styled}{pad} {edge}")
+            lines.append(indent + self.themes.surface_line(f"{edge} {styled}{pad} {edge}"))
         lines.append(bot)
         return lines
 
@@ -689,10 +692,28 @@ class Renderer:
         if total == 0:
             return ["No themes available."]
         sel = max(0, min(total - 1, selected_idx))
+        preview_w = max(12, w - 32) if w >= 80 else (max(12, w - 2) if w >= 40 else w)
+
+        def _pv_row(segs: Sequence[tuple[str, str, bool]]) -> str:
+            out: list[str] = []
+            used = 0
+            for tok, raw_s, is_bold in segs:
+                rem = preview_w - used
+                if rem <= 0:
+                    break
+                fit = self._fit_text(raw_s, rem)
+                if not fit:
+                    continue
+                out.append(self.themes.fg(tok, fit, bold=is_bold))
+                used += display_width(fit)
+            pad = " " * max(0, preview_w - used)
+            return self.themes.surface_line("".join(out) + pad)
+
         preview_lines = [
-            self.themes.fg("role_planner", f"{g.plan} PLANNER", bold=True) + "   " + self.themes.fg("text_muted", "Investigate scope"),
-            self.themes.fg("role_worker", f"{g.worker} WORKER", bold=True) + "    " + self.themes.fg("text_muted", "Run checks"),
-            self.themes.fg("status_ok", f"{g.ok} 8 passed") + "  " + self.themes.fg("status_warn", f"{g.warn} retry 1/2"),
+            _pv_row((("accent_brand", f" {g.brand} Anywhere", True), ("text_muted", f" {g.dot} {self.themes.active.label}", False))),
+            _pv_row((("role_planner", f" {g.plan} PLANNER", True), ("text_muted", "   Investigate scope", False))),
+            _pv_row((("role_worker", f" {g.worker} WORKER", True), ("text_muted", "    Run checks", False))),
+            _pv_row((("status_ok", f" {g.ok} 8 passed", False), ("status_warn", f"  {g.warn} retry 1/2", False))),
         ]
 
         if w < 40:

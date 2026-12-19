@@ -354,18 +354,22 @@ def run_interactive_chat(
 
     w_label = f"{worker_prof['name']} {console.renderer.g.mul} {worker_prof.get('workers', 1)}" if worker_prof else "single-model"
     p_label = f"{planner_prof['name']} {console.renderer.g.dot} {'editable' if cfg.planner_edit else 'read-only'}"
-    console.write_lines(
-        console.renderer.render_startup_card(
-            version=__version__,
-            workspace=str(ws.primary_root),
-            mode=cfg.mode,
-            mcp_url="(local session)",
-            mcp_online=True,
-            tunnel="local",
-            planner_label=p_label,
-            worker_label=w_label,
+
+    def _render_banner() -> None:
+        console.write_lines(
+            console.renderer.render_startup_card(
+                version=__version__,
+                workspace=str(ws.primary_root),
+                mode=cfg.mode,
+                mcp_url="(local session)",
+                mcp_online=True,
+                tunnel="local",
+                planner_label=p_label,
+                worker_label=w_label,
+            )
         )
-    )
+
+    _render_banner()
     for warn in theme_manager.pop_warnings():
         console.write_line(console.themes.fg("status_warn", warn))
 
@@ -407,33 +411,41 @@ def run_interactive_chat(
                     if not rest and console.rich_tty:
                         chosen, warn = console.pick_theme()
                         if chosen:
-                            console.write_line(console.themes.fg("status_ok", f"Theme applied: {chosen.label}"))
+                            console.write_line(console.themes.fg("status_ok", f"{console.renderer.g.ok} Theme applied: {chosen.label} ({chosen.id})"))
                             if warn:
                                 console.write_line(console.themes.fg("status_warn", warn))
+                            _render_banner()
                     elif rest == "list":
                         for info in theme_manager.list_themes():
                             marks = ", ".join(k for k in ("active", "saved") if info[k])
                             console.write_line(f"  - {info['id']}" + (f" ({marks})" if marks else ""))
                     elif rest == "reset":
                         ch, w = theme_manager.reset()
-                        console.write_line(f"Theme reset to {ch.id}." + (f" {w}" if w else ""))
+                        console.write_line(console.themes.fg("status_ok", f"{console.renderer.g.ok} Theme reset to {ch.label} ({ch.id})."))
+                        if w:
+                            console.write_line(console.themes.fg("status_warn", w))
+                        _render_banner()
                     elif rest == "reload":
                         try:
                             ch = theme_manager.reload()
-                            console.write_line(f"Reloaded theme {ch.id}.")
+                            console.write_line(console.themes.fg("status_ok", f"{console.renderer.g.ok} Reloaded theme {ch.label} ({ch.id})."))
+                            _render_banner()
                         except ThemeError as exc:
                             console.write_line(console.themes.fg("status_err", str(exc)))
                     elif rest.startswith("new "):
                         nid = rest.split(None, 1)[1].strip()
                         try:
                             fp = theme_manager.create_custom(nid)
-                            console.write_line(f"Created custom theme: {fp}")
+                            console.write_line(console.themes.fg("status_ok", f"{console.renderer.g.ok} Created custom theme: {fp}"))
                         except ThemeError as exc:
                             console.write_line(console.themes.fg("status_err", str(exc)))
                     elif rest:
                         try:
                             ch, w = theme_manager.apply(rest, persist=True)
-                            console.write_line(f"Theme switched to {ch.id}." + (f" {w}" if w else ""))
+                            console.write_line(console.themes.fg("status_ok", f"{console.renderer.g.ok} Theme applied: {ch.label} ({ch.id})."))
+                            if w:
+                                console.write_line(console.themes.fg("status_warn", w))
+                            _render_banner()
                         except ThemeError as exc:
                             console.write_line(console.themes.fg("status_err", str(exc)))
                     continue

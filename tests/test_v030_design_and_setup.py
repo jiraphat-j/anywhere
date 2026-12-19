@@ -486,6 +486,81 @@ class TestV030DesignAndSetup(unittest.TestCase):
             srv.server_close()
             t.join(timeout=2.0)
 
+    def test_theme_surface_repaint_and_picker_preview(self) -> None:
+        from anywhere.cli import _handle_slash_command
+
+        home = self.base / "home_surface"
+        mgr_tc = ThemeManager(home_dir=home, color_mode="truecolor")
+        mgr_256 = ThemeManager(home_dir=home, color_mode="ansi256")
+        mgr_16 = ThemeManager(home_dir=home, color_mode="ansi16")
+        mgr_none = ThemeManager(home_dir=home, color_mode="none")
+
+        styled_tc = mgr_tc.surface_line(mgr_tc.fg("accent_brand", "hi"))
+        self.assertTrue(styled_tc.startswith("\x1b[48;2;11;12;22m"))
+        self.assertIn("\x1b[0m\x1b[48;2;11;12;22m", styled_tc)
+        self.assertTrue(styled_tc.endswith("\x1b[0m"))
+
+        styled_256 = mgr_256.surface_line(mgr_256.fg("accent_brand", "hi"))
+        self.assertTrue(styled_256.startswith("\x1b[48;5;232m"))
+
+        self.assertEqual(mgr_16.surface_line("plain"), "plain")
+        self.assertEqual(mgr_none.surface_line("plain"), "plain")
+
+        # Startup card & theme picker visibly differ across Prism, Frost, Ember and stay within width
+        rend = Renderer(mgr_tc, ascii_mode=False, width_override=80)
+        cards: dict[str, str] = {}
+        for tid in ("prism", "frost", "ember"):
+            mgr_tc.preview(tid)
+            cards[tid] = "\n".join(
+                rend.render_startup_card(
+                    version="0.3.0",
+                    workspace="/dev/app",
+                    mode="full",
+                    mcp_url="https://example.ts.net/mcp",
+                    tunnel="tailscale",
+                )
+            )
+        self.assertNotEqual(cards["prism"], cards["frost"])
+        self.assertNotEqual(cards["prism"], cards["ember"])
+        self.assertNotEqual(cards["frost"], cards["ember"])
+        self.assertIn("\x1b[48;2;23;17;13m", cards["ember"])
+        self.assertIn("\x1b[48;2;6;25;30m", cards["frost"])
+
+        themes = mgr_tc.available_themes()
+        for width in (40, 60, 80, 100):
+            r_w = Renderer(mgr_tc, ascii_mode=False, width_override=width)
+            for row in r_w.render_theme_picker(themes, 2, active_id="ember", saved_id="prism"):
+                plain = _ANSI_STRIP.sub("", row)
+                self.assertLessEqual(display_width(plain), width, f"Picker overflow at W={width}: {plain!r}")
+
+        # `/theme ember` invokes on_theme_applied callback and switches active theme
+        ws_dir = self.base / "ws_theme"
+        ws_dir.mkdir()
+        st_dir = self.base / "st_theme"
+        st_dir.mkdir()
+        ws = Workspace([ws_dir])
+        watcher = WorkspaceWatcher(ws)
+        board = MarkdownBoard(ws_dir / ".anywhere-board.md", watcher=watcher)
+        queue = OperatorQueue(st_dir / "queue.json")
+        cfg = Config(roots=[ws_dir], mode="full", state_dir=st_dir)
+        mgr_tc.apply("prism", persist=True)
+        applied_calls: list[str] = []
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            keep = _handle_slash_command(
+                "/theme ember",
+                cfg=cfg,
+                oauth=None,
+                watcher=watcher,
+                board=board,
+                queue=queue,
+                theme_manager=mgr_tc,
+                on_theme_applied=lambda: applied_calls.append(mgr_tc.active.id),
+            )
+        self.assertTrue(keep)
+        self.assertEqual(mgr_tc.active.id, "ember")
+        self.assertEqual(applied_calls, ["ember"])
+
 
 if __name__ == "__main__":
     unittest.main()

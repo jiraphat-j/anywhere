@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 
 from . import __version__
 from .board import BoardMessage, MarkdownBoard
@@ -361,6 +361,7 @@ def _handle_slash_command(
     server: AnywhereServer | None = None,
     theme_manager: ThemeManager | None = None,
     console: TuiConsole | None = None,
+    on_theme_applied: Callable[[], None] | None = None,
 ) -> bool:
     """Handle one interactive slash command. Returns False when `/quit` is requested."""
     line = raw_line.strip()
@@ -459,13 +460,34 @@ def _handle_slash_command(
 
     if cmd == "/theme":
         mgr = theme_manager or ThemeManager()
+
+        def _emit_ok(msg: str) -> None:
+            if console is not None:
+                console.write_line(console.themes.fg("status_ok", f"{console.renderer.g.ok} {msg}"))
+            else:
+                print(msg)
+
+        def _emit_warn(msg: str) -> None:
+            if console is not None:
+                console.write_line(console.themes.fg("status_warn", msg))
+            else:
+                print(msg)
+
+        def _emit_err(msg: str) -> None:
+            if console is not None:
+                console.write_line(console.themes.fg("status_err", msg))
+            else:
+                print(msg)
+
         if not args:
             if console is not None and console.rich_tty:
                 chosen, warn = console.pick_theme()
                 if chosen is not None:
-                    console.write_line(console.themes.fg("status_ok", f"Theme applied: {chosen.label} ({chosen.id})"))
+                    _emit_ok(f"Theme applied: {chosen.label} ({chosen.id})")
                     if warn:
-                        console.write_line(console.themes.fg("status_warn", warn))
+                        _emit_warn(warn)
+                    if on_theme_applied is not None:
+                        on_theme_applied()
                 else:
                     console.write_line(console.themes.fg("text_muted", "Theme selection cancelled."))
             else:
@@ -481,14 +503,20 @@ def _handle_slash_command(
             return True
         if sub == "reset":
             chosen, warn = mgr.reset()
-            print(f"Theme reset to {chosen.id}." + (f" {warn}" if warn else ""))
+            _emit_ok(f"Theme reset to {chosen.label} ({chosen.id}).")
+            if warn:
+                _emit_warn(warn)
+            if on_theme_applied is not None:
+                on_theme_applied()
             return True
         if sub == "reload":
             try:
                 chosen = mgr.reload()
-                print(f"Reloaded theme {chosen.id}.")
+                _emit_ok(f"Reloaded theme {chosen.label} ({chosen.id}).")
+                if on_theme_applied is not None:
+                    on_theme_applied()
             except ThemeError as exc:
-                print(str(exc))
+                _emit_err(str(exc))
             return True
         if sub == "new":
             if len(args) < 2:
@@ -496,15 +524,19 @@ def _handle_slash_command(
                 return True
             try:
                 fp = mgr.create_custom(args[1])
-                print(f"Created custom theme: {fp} (activate with /theme {args[1].lower()})")
+                _emit_ok(f"Created custom theme: {fp} (activate with /theme {args[1].lower()})")
             except ThemeError as exc:
-                print(str(exc))
+                _emit_err(str(exc))
             return True
         try:
             chosen, warn = mgr.apply(sub, persist=True)
-            print(f"Theme applied: {chosen.label} ({chosen.id})." + (f" {warn}" if warn else ""))
+            _emit_ok(f"Theme applied: {chosen.label} ({chosen.id}).")
+            if warn:
+                _emit_warn(warn)
+            if on_theme_applied is not None:
+                on_theme_applied()
         except ThemeError as exc:
-            print(str(exc))
+            _emit_err(str(exc))
         return True
 
     if cmd == "/planner":
@@ -1271,9 +1303,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     def on_file_event(ev: ChangeEvent) -> None:
         if not cfg.headless:
             safe_print(
-                _c("90", f"[fs rev={ev.rev}] ")
-                + _c("36", f"{ev.event.upper()} {ev.rel_path}")
-                + _c("90", f" (by {ev.actor}) {ev.summary}")
+                theme_mgr.fg("text_muted", f"[fs rev={ev.rev}] ")
+                + theme_mgr.fg("role_worker", f"{ev.event.upper()} {ev.rel_path}")
+                + theme_mgr.fg("text_muted", f" (by {ev.actor}) {ev.summary}")
             )
 
     def on_board_message(msg: BoardMessage) -> None:
@@ -1282,22 +1314,31 @@ def main(argv: Sequence[str] | None = None) -> int:
             if len(preview) > 100:
                 preview = preview[:97] + "..."
             safe_print(
-                _c("90", f"[board #{msg.id}] ")
-                + _c("35", f"{msg.sender} -> {msg.to}: ")
-                + preview
+                theme_mgr.fg("text_muted", f"[board #{msg.id}] ")
+                + theme_mgr.fg("role_planner", f"{msg.sender} -> {msg.to}: ")
+                + theme_mgr.fg("text_primary", preview)
             )
 
     def on_mcp_activity(actor: str, tool: str, summary: str, is_error: bool) -> None:
         if not cfg.headless:
-            badge = _c("31", "ERR") if is_error else _c("32", "OK")
+            badge = theme_mgr.fg("status_err", "ERR") if is_error else theme_mgr.fg("status_ok", "OK")
             detail = f" ({summary})" if summary else ""
-            safe_print(_c("90", f"[mcp] ") + _c("1;34", actor) + f" -> {tool}{detail} [{badge}]")
+            safe_print(
+                theme_mgr.fg("text_muted", "[mcp] ")
+                + theme_mgr.fg("accent_brand", actor, bold=True)
+                + f" -> {tool}{detail} [{badge}]"
+            )
 
     def on_http_event(method: str, path: str, status: int, detail: str) -> None:
         if not cfg.headless:
-            color = "32" if status < 400 else ("33" if status < 500 else "31")
+            tok = "status_ok" if status < 400 else ("status_warn" if status < 500 else "status_err")
             extra = f" ({detail})" if detail else ""
-            safe_print(_c("90", "[http] ") + f"{method} {path} -> " + _c(color, str(status)) + _c("90", extra))
+            safe_print(
+                theme_mgr.fg("text_muted", "[http] ")
+                + f"{method} {path} -> "
+                + theme_mgr.fg(tok, str(status))
+                + theme_mgr.fg("text_muted", extra)
+            )
 
     def on_queue_event(event_type: str, item: QueueItem, detail: str) -> None:
         if cfg.headless or event_type == "added":
@@ -1306,14 +1347,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if len(preview) > 80:
             preview = preview[:77] + "..."
         if event_type == "delivered":
-            safe_print(_c("1;33", f"[steer #{item.id}] DELIVERED to {detail}: ") + preview)
+            safe_print(theme_mgr.fg("steer_urgent", f"[steer #{item.id}] DELIVERED to {detail}: ", bold=True) + preview)
         elif event_type == "claimed":
-            safe_print(_c("36", f"[queue #{item.id}] CLAIMED by {detail}: ") + preview)
+            safe_print(theme_mgr.fg("role_worker", f"[queue #{item.id}] CLAIMED by {detail}: ") + preview)
         elif event_type == "acked":
             note_part = f" ({item.note})" if item.note else ""
-            safe_print(_c("32", f"[{item.kind} #{item.id}] DONE by {detail}{note_part}"))
+            safe_print(theme_mgr.fg("status_ok", f"[{item.kind} #{item.id}] DONE by {detail}{note_part}"))
         elif event_type == "cancelled":
-            safe_print(_c("90", f"[{item.kind} #{item.id}] CANCELLED"))
+            safe_print(theme_mgr.fg("text_muted", f"[{item.kind} #{item.id}] CANCELLED"))
 
     try:
         workspace = Workspace(cfg.roots)
@@ -1332,7 +1373,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     def on_orch_event(tag: str, message: str) -> None:
         if not cfg.headless:
-            safe_print(_c("1;36", f"[{tag}] ") + message)
+            safe_print(theme_mgr.fg("accent_brand", f"[{tag}] ", bold=True) + message)
 
     orchestrator = PlanOrchestrator(
         cfg.state_dir / "plan.json",
@@ -1445,6 +1486,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             except (ValueError, OSError):
                 pass
 
+    def _repaint_banner() -> None:
+        _print_banner(
+            cfg,
+            workspace,
+            local_port,
+            tunnel_handle,
+            oauth,
+            None,
+            processes=processes,
+            orchestrator=orchestrator,
+            console=console if not cfg.headless else None,
+        )
+
     try:
         if is_headless:
             while not stop_event.is_set():
@@ -1467,6 +1521,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         server=server,
                         theme_manager=theme_mgr,
                         console=console,
+                        on_theme_applied=_repaint_banner,
                     )
                     if not keep_going:
                         break
