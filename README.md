@@ -85,6 +85,7 @@ anywhere worker --name w2 --root /path/to/repo --cmd 'my-agent-cli --prompt-file
 | Command | Action |
 | :--- | :--- |
 | `/theme` · `/mode ro\|edit\|full` · `/status` | Theme picker, permission mode, runtime status |
+| `/workspace [path...]` · `/cd <path>` | Show or switch workspace folder(s) live |
 | `/steer <msg>` · `/queue <task>` · `/say <msg>` | Inject live guidance, queue tasks, post to board |
 | `/planner <agent>` · `/worker <agent>` · `/role` | Assign orchestrator roles (`/roles`, `/plan`, `/approve`) |
 | `/pair [label]` · `/lock` · `/clients` · `/revoke` | Manage 5-min OAuth pairing windows and clients |

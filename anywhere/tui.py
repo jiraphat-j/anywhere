@@ -124,6 +124,8 @@ SERVER_SLASH_COMMANDS: tuple[SlashCommandSpec, ...] = (
     SlashCommandSpec("/desktop", "[on|off]", "Toggle computer use", "/desktop on", False),
     SlashCommandSpec("/sudo", "[on|off]", "Toggle elevated sudo", "/sudo on", False),
     SlashCommandSpec("/theme", "[id|list|new]", "Preview or switch theme", "/theme frost", False),
+    SlashCommandSpec("/workspace", "[path ...]", "Show or switch workspace folder(s)", "/workspace ~/projects/app", False),
+    SlashCommandSpec("/cd", "<path>", "Switch workspace folder (alias)", "/cd ../other-repo", True),
     SlashCommandSpec("/clients", "", "List paired OAuth clients", "/clients", False),
     SlashCommandSpec("/revoke", "<id|all>", "Revoke access", "/revoke w1", True),
     SlashCommandSpec("/changes", "[n]", "Show recent file changes", "/changes 15", False),

@@ -405,17 +405,27 @@ class OAuthStore:
             data = self._load()
             pair = data.get("pending_pair")
             now = time.time()
+            if not pair:
+                raise OAuthError("no active pairing window — run /pair first")
+            if now >= pair.get("until", 0):
+                raise OAuthError("pairing window expired — run /pair")
+            existing_cid = pair.get("client_id")
+            if existing_cid is not None:
+                old = data["clients"].get(existing_cid)
+                if old is not None and (old.get("paired") or old.get("manual")):
+                    raise OAuthError("pairing window already used — run /pair")
+                data["clients"].pop(existing_cid, None)
             if (
-                not pair
-                or now >= pair.get("until", 0)
-                or pair.get("client_id") is not None
-                or not isinstance(redirects, list)
+                not isinstance(redirects, list)
                 or not (1 <= len(redirects) <= 10)
                 or len(set(redirects)) != len(redirects)
-                or not all(isinstance(r, str) and self._accept_redirect(r) for r in redirects)
-                or auth_method not in SUPPORTED_AUTH_METHODS
             ):
-                raise OAuthError("request denied")
+                raise OAuthError("invalid redirect_uris")
+            for r in redirects:
+                if not isinstance(r, str) or not self._accept_redirect(r):
+                    raise OAuthError(f"disallowed redirect_uri: {r} (use --allow-redirect-host)")
+            if auth_method not in SUPPORTED_AUTH_METHODS:
+                raise OAuthError(f"unsupported auth_method: {auth_method}")
 
             client_id = _opaque()
             client_secret = "" if auth_method == "none" else _opaque()

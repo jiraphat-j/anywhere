@@ -386,6 +386,35 @@ class TestOAuthFlow(unittest.TestCase):
         self.assertIsNotNone(verified)
         self.assertEqual(verified["label"], "manual-ai")
 
+    def test_register_diagnostics_and_dcr_retry(self) -> None:
+        http_events: list[tuple[str, str, int, str]] = []
+        self.server.on_http = lambda m, p, s, d: http_events.append((m, p, s, d))
+        redirect = "https://oauth-redirect.googleusercontent.com/r/dcr-retry"
+        reg_body = json.dumps(
+            {"redirect_uris": [redirect], "token_endpoint_auth_method": "client_secret_post"}
+        ).encode("utf-8")
+
+        # Without an open pairing window -> 400 + clear local diagnostic
+        st, _, data = self._request("POST", "/register", body=reg_body, headers={"Content-Type": "application/json"})
+        self.assertEqual(st, 400)
+        self.assertEqual(json.loads(data), {"error": "invalid_request"})
+        self.assertTrue(any(p == "/register" and s == 400 and "no active pairing window" in d for _, p, s, d in http_events))
+
+        # With an open pairing window, retrying DCR replaces stale unpaired client -> 201
+        self.oauth.arm(label="retry-ai")
+        st1, _, d1 = self._request("POST", "/register", body=reg_body, headers={"Content-Type": "application/json"})
+        st2, _, d2 = self._request("POST", "/register", body=reg_body, headers={"Content-Type": "application/json"})
+        self.assertEqual(st1, 201)
+        self.assertEqual(st2, 201)
+        self.assertNotEqual(json.loads(d1)["client_id"], json.loads(d2)["client_id"])
+
+        # On a manual pairing window -> 400 "pairing window already used"
+        http_events.clear()
+        self.oauth.arm(label="manual-lock", manual=True)
+        st3, _, _ = self._request("POST", "/register", body=reg_body, headers={"Content-Type": "application/json"})
+        self.assertEqual(st3, 400)
+        self.assertTrue(any(p == "/register" and s == 400 and "pairing window already used" in d for _, p, s, d in http_events))
+
 
 if __name__ == "__main__":
     unittest.main()

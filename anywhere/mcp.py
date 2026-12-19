@@ -595,6 +595,12 @@ class McpRuntime:
         self._board_rel = workspace.rel_path(board.path)
         self._todos = TodoStore(config.state_dir / "todos.json")
 
+    def on_workspace_switched(self) -> None:
+        """Refresh cached board relative path and clear per-actor live update cursors."""
+        self._board_rel = self._workspace.rel_path(self._board.path)
+        with self._cursor_lock:
+            self._cursors.clear()
+
     def _allowed_tools(self, actor: str | None = None) -> frozenset[str]:
         base = set(MODE_ALLOWED_TOOLS[self._config.mode])
         if self._config.computer_use:

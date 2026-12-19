@@ -86,7 +86,17 @@ class MarkdownBoard:
 
     @property
     def path(self) -> Path:
-        return self._path
+        with self._lock:
+            return self._path
+
+    def switch_path(self, board_path: Path) -> None:
+        """Point the board at a new workspace's Markdown file and reload messages."""
+        with self._lock:
+            self._path = Path(board_path)
+            self._messages.clear()
+            self._next_id = 1
+            self._load_existing()
+            self._cond.notify_all()
 
     @property
     def latest_id(self) -> int:

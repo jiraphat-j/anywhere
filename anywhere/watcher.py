@@ -123,6 +123,16 @@ class WorkspaceWatcher:
         with self._lock:
             self._suppress_paths.add(rel_path)
 
+    def reset(self) -> int:
+        """Reset tracked snapshots/events and re-seed after a live workspace switch."""
+        with self._lock:
+            self._snapshots.clear()
+            self._events.clear()
+            self._rev += 1
+            self._seed_initial_snapshots()
+            self._cond.notify_all()
+            return self._rev
+
     def _seed_initial_snapshots(self) -> None:
         for file_path in self._workspace.iter_files():
             rel = self._workspace.rel_path(file_path)

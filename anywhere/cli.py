@@ -41,7 +41,7 @@ from .tui import SERVER_SLASH_COMMANDS, TuiConsole
 from .tunnel import TunnelError, TunnelHandle, start_tunnel
 from .watcher import ChangeEvent, WorkspaceWatcher, format_relative_age
 from .worker_runner import run_worker_loop
-from .workspace import Workspace
+from .workspace import Workspace, WorkspaceError
 
 _USE_COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
 
@@ -362,6 +362,7 @@ def _handle_slash_command(
     theme_manager: ThemeManager | None = None,
     console: TuiConsole | None = None,
     on_theme_applied: Callable[[], None] | None = None,
+    on_workspace_switch: Callable[[list[Path]], list[Path]] | None = None,
 ) -> bool:
     """Handle one interactive slash command. Returns False when `/quit` is requested."""
     line = raw_line.strip()
@@ -448,6 +449,7 @@ def _handle_slash_command(
             "  /mode ro|edit|full     Switch permission mode live\n"
             "  /desktop [on|off]      Toggle opt-in desktop vision & GUI control live\n"
             "  /sudo [on|off]         Toggle opt-in elevated sudo execution live\n"
+            "  /workspace [path...]   Show or switch active workspace folder(s) live (alias: /cd)\n"
             "  /clients               List paired OAuth clients and active agents\n"
             "  /revoke <id|all>       Revoke a paired client or all clients\n"
             "  /changes [n]           Show last N workspace file changes\n"
@@ -456,6 +458,44 @@ def _handle_slash_command(
             "  /status                Print current runtime summary\n"
             "  /quit                  Stop Anywhere cleanly"
         )
+        return True
+
+    if cmd in {"/workspace", "/cd"}:
+        def _ws_emit(tok: str, msg: str) -> None:
+            if console is not None:
+                console.write_line(console.themes.fg(tok, msg))
+            else:
+                print(msg)
+
+        if not args:
+            roots = watcher._workspace.roots
+            if len(roots) == 1:
+                _ws_emit("text_primary", f"Workspace: {roots[0].path}")
+            else:
+                _ws_emit("text_primary", "Workspaces:")
+                for r in roots:
+                    _ws_emit("text_muted", f"  - {r.name}: {r.path}")
+            return True
+
+        primary = watcher._workspace.primary_root
+        candidates: list[Path] = []
+        for raw_arg in args:
+            p = Path(raw_arg).expanduser()
+            candidates.append(p if p.is_absolute() else (primary / p))
+        try:
+            if on_workspace_switch is not None:
+                updated_paths = on_workspace_switch(candidates)
+            else:
+                updated_roots = watcher._workspace.set_roots(candidates)
+                updated_paths = [r.path for r in updated_roots]
+                cfg.roots = updated_paths
+            ok_icon = f"{console.renderer.g.ok} " if console is not None else ""
+            if len(updated_paths) == 1:
+                _ws_emit("status_ok", f"{ok_icon}Workspace switched to: {updated_paths[0]}")
+            else:
+                _ws_emit("status_ok", f"{ok_icon}Workspaces switched ({len(updated_paths)}): " + ", ".join(str(p) for p in updated_paths))
+        except (WorkspaceError, OSError) as exc:
+            _ws_emit("status_err", f"Cannot switch workspace: {exc}")
         return True
 
     if cmd == "/theme":
@@ -1499,6 +1539,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             console=console if not cfg.headless else None,
         )
 
+    def _switch_workspace(new_roots: list[Path]) -> list[Path]:
+        updated = workspace.set_roots(new_roots)
+        cfg.roots = [r.path for r in updated]
+        processes.kill_all()
+        watcher.reset()
+        board.switch_path(workspace.primary_root / cfg.board_file)
+        runtime.on_workspace_switched()
+        write_runtime_info(
+            cfg.state_dir,
+            host=cfg.host,
+            port=local_port,
+            admin_token=server.admin_token,
+            issuer=tunnel_handle.issuer if tunnel_handle is not None else None,
+            workspace=workspace.primary_root,
+        )
+        _repaint_banner()
+        return cfg.roots
+
     try:
         if is_headless:
             while not stop_event.is_set():
@@ -1522,6 +1580,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         theme_manager=theme_mgr,
                         console=console,
                         on_theme_applied=_repaint_banner,
+                        on_workspace_switch=_switch_workspace,
                     )
                     if not keep_going:
                         break

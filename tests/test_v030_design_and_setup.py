@@ -561,6 +561,80 @@ class TestV030DesignAndSetup(unittest.TestCase):
         self.assertEqual(mgr_tc.active.id, "ember")
         self.assertEqual(applied_calls, ["ember"])
 
+    def test_live_workspace_and_cd_switching(self) -> None:
+        from anywhere.cli import _handle_slash_command
+        from anywhere.workspace import WorkspaceSecurityError
+
+        dir1 = self.base / "ws1"
+        dir2 = self.base / "ws2"
+        dir1.mkdir()
+        dir2.mkdir()
+        (dir1 / "old.txt").write_text("old\n", encoding="utf-8")
+        (dir2 / "new.txt").write_text("new\n", encoding="utf-8")
+        st_dir = self.base / "st_ws"
+        st_dir.mkdir()
+
+        ws = Workspace([dir1])
+        watcher = WorkspaceWatcher(ws)
+        board = MarkdownBoard(dir1 / ".anywhere-board.md", watcher=watcher)
+        queue = OperatorQueue(st_dir / "queue.json")
+        procs = ProcessManager(ws, watcher)
+        cfg = Config(roots=[dir1], mode="full", state_dir=st_dir)
+        rt = McpRuntime(config=cfg, workspace=ws, watcher=watcher, board=board, processes=procs, queue=queue)
+        # Switch callback matching main()
+        def _switch(new_roots: list[Path]) -> list[Path]:
+            updated = ws.set_roots(new_roots)
+            cfg.roots = [r.path for r in updated]
+            procs.kill_all()
+            watcher.reset()
+            board.switch_path(ws.primary_root / cfg.board_file)
+            rt.on_workspace_switched()
+            return cfg.roots
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            _handle_slash_command(
+                f"/workspace {dir2.as_posix()}",
+                cfg=cfg,
+                oauth=None,
+                watcher=watcher,
+                board=board,
+                queue=queue,
+                on_workspace_switch=_switch,
+            )
+        self.assertEqual(ws.primary_root, dir2.resolve())
+        self.assertEqual(board.path, dir2.resolve() / cfg.board_file)
+        self.assertEqual((ws.resolve("new.txt", must_exist=True)).read_text(encoding="utf-8"), "new\n")
+        with self.assertRaises(WorkspaceSecurityError):
+            ws.resolve(str(dir1 / "old.txt"))
+
+        # Relative `/cd ../ws1` switches back
+        with contextlib.redirect_stdout(buf):
+            _handle_slash_command(
+                "/cd ../ws1",
+                cfg=cfg,
+                oauth=None,
+                watcher=watcher,
+                board=board,
+                queue=queue,
+                on_workspace_switch=_switch,
+            )
+        self.assertEqual(ws.primary_root, dir1.resolve())
+        self.assertEqual(board.path, dir1.resolve() / cfg.board_file)
+
+        # Invalid folder keeps current workspace unchanged
+        with contextlib.redirect_stdout(buf):
+            _handle_slash_command(
+                f"/workspace {(self.base / 'missing_dir').as_posix()}",
+                cfg=cfg,
+                oauth=None,
+                watcher=watcher,
+                board=board,
+                queue=queue,
+                on_workspace_switch=_switch,
+            )
+        self.assertEqual(ws.primary_root, dir1.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()
