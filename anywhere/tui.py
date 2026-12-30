@@ -908,11 +908,18 @@ class TuiConsole:
         self.is_tty = bool(sys.stdin.isatty() and sys.stdout.isatty())
         term = (os.environ.get("TERM") or "").strip().lower()
         self.rich_tty = self.is_tty and term != "dumb"
+        ok_vt: bool | None = None
         if os.name == "nt" and self.rich_tty:
             ok_vt, _ = _enable_windows_vt()
             if not ok_vt:
-                self.rich_tty = False
-        self.themes.set_color_mode(detect_color_mode(is_tty=self.rich_tty))
+                has_vt_env = bool(
+                    os.environ.get("WT_SESSION")
+                    or (os.environ.get("COLORTERM") or "").strip()
+                    or "xterm" in (os.environ.get("TERM") or "").lower()
+                )
+                if not has_vt_env:
+                    self.rich_tty = False
+        self.themes.set_color_mode(detect_color_mode(is_tty=self.rich_tty, vt_enabled=ok_vt))
         self.ascii_mode = detect_ascii_mode(force_ascii=force_ascii, stream=sys.stdout)
         self.renderer = Renderer(self.themes, ascii_mode=self.ascii_mode)
         self._on_toggle_detail = on_toggle_detail

@@ -308,7 +308,13 @@ def load_custom_theme_file(path: Path) -> Theme:
     return Theme(id=theme_id, label=label, bundled=False, extends=parent_id, colors=merged, source_path=p)
 
 
-def detect_color_mode(env: Mapping[str, str] | None = None, *, is_tty: bool = True) -> str:
+def detect_color_mode(
+    env: Mapping[str, str] | None = None,
+    *,
+    is_tty: bool = True,
+    platform_name: str | None = None,
+    vt_enabled: bool | None = None,
+) -> str:
     """Adaptively detect terminal color capability (`none`, `ansi16`, `ansi256`, `truecolor`)."""
     source = os.environ if env is None else env
     if source.get("NO_COLOR", "") != "":
@@ -316,13 +322,34 @@ def detect_color_mode(env: Mapping[str, str] | None = None, *, is_tty: bool = Tr
     if not is_tty:
         return "none"
     term = (source.get("TERM") or "").strip().lower()
-    if term in {"", "dumb"}:
+    if term == "dumb":
         return "none"
     colorterm = (source.get("COLORTERM") or "").strip().lower()
     if colorterm in {"truecolor", "24bit"}:
         return "truecolor"
     if "256color" in term:
         return "ansi256"
+
+    plat = os.name if platform_name is None else platform_name
+    if plat == "nt":
+        if source.get("WT_SESSION") or (source.get("TERM_PROGRAM") or "").strip().lower() in {
+            "vscode",
+            "wezterm",
+            "alacritty",
+            "hyper",
+            "mintty",
+        }:
+            return "truecolor"
+        if vt_enabled is True:
+            return "truecolor"
+        if vt_enabled is False:
+            return "none"
+        if term == "":
+            return "truecolor"
+        return "ansi16"
+
+    if term == "":
+        return "none"
     return "ansi16"
 
 

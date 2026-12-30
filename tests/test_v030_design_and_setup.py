@@ -76,6 +76,11 @@ class TestV030DesignAndSetup(unittest.TestCase):
         self.assertEqual(detect_color_mode({"COLORTERM": "truecolor", "TERM": "xterm-256color"}, is_tty=True), "truecolor")
         self.assertEqual(detect_color_mode({"TERM": "xterm-256color"}, is_tty=True), "ansi256")
         self.assertEqual(detect_color_mode({"TERM": "linux"}, is_tty=True), "ansi16")
+        self.assertEqual(detect_color_mode({}, is_tty=True, platform_name="nt", vt_enabled=True), "truecolor")
+        self.assertEqual(detect_color_mode({"WT_SESSION": "1"}, is_tty=True, platform_name="nt"), "truecolor")
+        self.assertEqual(detect_color_mode({}, is_tty=True, platform_name="nt", vt_enabled=False), "none")
+        self.assertEqual(detect_color_mode({"NO_COLOR": "1"}, is_tty=True, platform_name="nt", vt_enabled=True), "none")
+        self.assertEqual(detect_color_mode({}, is_tty=True, platform_name="posix"), "none")
 
         home = self.base / "home"
         mgr = ThemeManager(home_dir=home, color_mode="truecolor")
